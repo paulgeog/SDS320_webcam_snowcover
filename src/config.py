@@ -3,7 +3,7 @@ import re
 from pathlib import Path
 from dotenv import load_dotenv
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parents[1]   # config.py sits in src/, repo root is one level up
 load_dotenv(ROOT / ".env")  # explicit path, so it works from notebooks in any folder
 
 WEBCAM_DIR = Path(os.environ["WEBCAM_DIR"])
