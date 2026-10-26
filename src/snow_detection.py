@@ -191,6 +191,23 @@ def pca_snow(filename, sky_mask_path=None, sky_is_white=True,
     value[valid] = flat
     unsure = np.zeros(valid.shape, dtype=bool)
     unsure[valid] = iunsure & (flat > 0)
-    return {"mask": np.nan_to_num(value, nan=0.0) >= ps_cut, "value": value,
-            "valid": valid, "unsure": unsure, "threshold": th,
-            "loadings": V, "explained_variance": var}
+    
+    cat = np.full(valid.shape, -1, dtype=np.int8)       # -1 = masked (sky, buildings)
+    flat_cat = np.zeros(len(B), dtype=np.int8)          # 0 = rock
+    flat_cat[isnow1] = 1                                # 1 = sunlit snow
+    flat_cat[isnow2] = 2                                # 2 = shaded snow
+    flat_cat[iunsure] = 3                               # 3 = unsure
+    cat[valid] = flat_cat
+
+    pc_diff = np.full(valid.shape, np.nan)
+    pc_diff[valid] = S[:, 1] - S[:, 2]
+
+    return {"mask": np.nan_to_num(value, nan=0.0) >= ps_cut,
+            "value": value,
+            "valid": valid,
+            "unsure": unsure,
+            "threshold": th,
+            "loadings": V,
+            "explained_variance": var,
+            "category": cat,
+            "pc_diff": pc_diff}
