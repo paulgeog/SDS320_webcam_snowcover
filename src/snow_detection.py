@@ -53,7 +53,12 @@ def load_image_and_mask(filename, sky_mask_path=None, sky_is_white=True,
     if valid.shape != rgb.shape[:2]:
         raise ValueError(f"Sky mask {valid.shape} and image {rgb.shape[:2]} differ in size")
 
-    if buildings_mask_path is not None:
+    if buildings_mask_path is None:
+        buildings_mask_path = ROOT / "data" / "perm_build_masks" / f"{station}_perm_build_mask_clean.png"
+    elif not Path(buildings_mask_path).exists():
+        raise FileNotFoundError(buildings_mask_path)
+    buildings_mask_path = Path(buildings_mask_path)
+    if buildings_mask_path.exists():
         bld = np.asarray(Image.open(buildings_mask_path).convert("L")) > 127
         if not buildings_is_white:
             bld = ~bld
