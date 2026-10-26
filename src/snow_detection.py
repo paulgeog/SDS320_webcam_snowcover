@@ -10,10 +10,10 @@ re-implemented from PRACTISE.m (Haerer et al., V.2.1).
     res["mask"]        # bool H x W, True = snow
 
 Both return a dict with at least:
-    mask       bool H x W, True = snow (sky = False)
-    value      float H x W: 1 snow / 0 no snow / NaN sky
+    mask       bool H x W, True = snow (sky/buildings = False)
+    value      float H x W: 1 snow / 0 no snow / NaN sky or buildings
                (pca_snow: also 0 < p < 1 for unsure pixels)
-    valid      bool H x W, True = pixel used (not sky)
+    valid      bool H x W, True = pixel used (not sky, not buildings)
     threshold  blue-band threshold that was used
 """
 from pathlib import Path
@@ -27,10 +27,14 @@ from .config import ROOT, STATIONS, FILENAME_RE, webcam_path
 # ==========================================================================
 # Shared helpers
 # ==========================================================================
-def load_image_and_mask(filename, sky_mask_path=None, sky_is_white=True):
-    """Load the webcam image (path derived via config.webcam_path) and the sky
-    mask. Returns (rgb uint8 HxWx3, valid bool HxW; True = not sky).
-    Default mask: data/sky_masks/<Station>_sky_mask_clean.png"""
+def load_image_and_mask(filename, sky_mask_path=None, sky_is_white=True,
+                        buildings_mask_path=None, buildings_is_white=True):
+    """Load the webcam image (path derived via config.webcam_path), the sky
+    mask and optionally a buildings mask. Returns (rgb uint8 HxWx3,
+    valid bool HxW; True = not sky and not building).
+    Default sky mask: data/sky_masks/<Station>_sky_mask_clean.png
+    Buildings mask: only used if buildings_mask_path is given
+    (buildings_is_white=True -> white = building)."""
     filename = Path(filename).name
     m = FILENAME_RE.match(filename)
     if m is None or m["code"] not in STATIONS:
@@ -45,9 +49,17 @@ def load_image_and_mask(filename, sky_mask_path=None, sky_is_white=True):
     if sky_mask_path is None:
         sky_mask_path = ROOT / "data" / "sky_masks" / f"{station}_sky_mask_clean.png"
     sky = np.asarray(Image.open(sky_mask_path).convert("L")) > 127
-    valid = ~sky if sky_is_white else sky
+    valid = ~sky if sky_is_white else sky.copy()
     if valid.shape != rgb.shape[:2]:
         raise ValueError(f"Sky mask {valid.shape} and image {rgb.shape[:2]} differ in size")
+
+    if buildings_mask_path is not None:
+        bld = np.asarray(Image.open(buildings_mask_path).convert("L")) > 127
+        if not buildings_is_white:
+            bld = ~bld
+        if bld.shape != valid.shape:
+            raise ValueError(f"Buildings mask {bld.shape} and image {valid.shape} differ in size")
+        valid &= ~bld
     return rgb, valid
 
 
@@ -114,12 +126,14 @@ def pca_scores(px, flip_pc2=False, flip_pc3=False):
 # Algorithm 1: blue-band threshold
 # ==========================================================================
 def threshold_snow(filename, sky_mask_path=None, sky_is_white=True,
+                   buildings_mask_path=None, buildings_is_white=True,
                    min_value=127, window=5):
     """Salvatori et al. (2011): blue >= first local minimum of the smoothed
     blue-band histogram (from DN 127 on, else 127) -> snow.
 
     Extra key: hist_smoothed (256-bin smoothed blue histogram)."""
-    rgb, valid = load_image_and_mask(filename, sky_mask_path, sky_is_white)
+    rgb, valid = load_image_and_mask(filename, sky_mask_path, sky_is_white,
+                                     buildings_mask_path, buildings_is_white)
     blue = rgb[..., 2][valid]
     th, hist_mean = blue_band_threshold(blue, min_value, window)
 
@@ -133,18 +147,22 @@ def threshold_snow(filename, sky_mask_path=None, sky_is_white=True,
 # Algorithm 2: blue band + PCA
 # ==========================================================================
 def pca_snow(filename, sky_mask_path=None, sky_is_white=True,
+             buildings_mask_path=None, buildings_is_white=True,
              min_value=127, window=5, thres_b_low=63, ps_cut=0.5,
+             shaded_margin=0.0, rock_ratio=1.0,
              flip_pc2=False, flip_pc3=False):
     """Haerer et al. (2016):
     1. sunlit snow : blue >= blue-band threshold
-    2. shaded snow : PC3 < PC2 and thres_b_low <= blue < threshold
-    3. sunny rock  : of the rest, blue < red
+    2. shaded snow : PC2 - PC3 > shaded_margin and thres_b_low <= blue < threshold
+    3. sunny rock  : of the rest, blue < rock_ratio * red
     4. the rest    : "unsure", linear snow probability from the blue band
     `mask` counts unsure pixels as snow if p >= ps_cut.
+    Defaults (shaded_margin=0, rock_ratio=1) reproduce PRACTISE.m.
 
     Extra keys: unsure (bool, decided only by the probability), loadings,
     explained_variance (PCA)."""
-    rgb, valid = load_image_and_mask(filename, sky_mask_path, sky_is_white)
+    rgb, valid = load_image_and_mask(filename, sky_mask_path, sky_is_white,
+                                     buildings_mask_path, buildings_is_white)
     px = rgb[valid].astype(np.int32)
     R, B = px[:, 0], px[:, 2]
 
@@ -152,10 +170,11 @@ def pca_snow(filename, sky_mask_path=None, sky_is_white=True,
     isnow1 = B >= th                                        # sunlit snow
 
     S, V, var = pca_scores(px, flip_pc2, flip_pc3)
-    shaded_cond = (S[:, 2] < S[:, 1]) & (B >= thres_b_low)
+    shaded_cond = (S[:, 1] - S[:, 2] > shaded_margin) & (B >= thres_b_low)
     isnow2 = shaded_cond & (B < th)                         # shaded snow
-    irock = ~(shaded_cond | isnow1) & (B < R)               # sunny rock
-    iunsure = ~(shaded_cond | isnow1) & (B >= R)            # unsure
+    is_red = B < rock_ratio * R
+    irock = ~(shaded_cond | isnow1) & is_red                # sunny rock
+    iunsure = ~(shaded_cond | isnow1) & ~is_red             # unsure
 
     flat = np.zeros(len(B), dtype=float)
     flat[isnow1 | isnow2] = 1.0
