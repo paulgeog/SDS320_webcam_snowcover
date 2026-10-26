@@ -2,31 +2,48 @@
 snow_detection.py - algorithmic first-level snow masks for webcam images,
 re-implemented from PRACTISE.m (Haerer et al., V.2.1).
 
-    threshold_snow(filename)  blue-band histogram threshold (Salvatori et al. 2011)
-    pca_snow(filename)        blue band + PCA for shaded snow (Haerer et al. 2016)
+    threshold_snow(filename)    blue-band histogram threshold (Salvatori et al. 2011)
+    pca_snow(filename)          blue band + PCA for shaded snow (Haerer et al. 2016)
+    pca_snow_zoned(filename)    pca_snow run separately on foreground and
+                                background, merged into one result
 
-    from src.snow_detection import threshold_snow, pca_snow
+    from src.snow_detection import threshold_snow, pca_snow, pca_snow_zoned
     res = pca_snow("7050-890711_20260101_1520UTC.jpg")
     res["mask"]        # bool H x W, True = snow
 
-Both return a dict with at least:
-    mask       bool H x W, True = snow (sky/buildings = False)
-    value      float H x W: 1 snow / 0 no snow / NaN sky or buildings
-               (pca_snow: also 0 < p < 1 for unsure pixels)
+All return a dict with at least:
+    mask       bool H x W, True = snow (excluded pixels = False)
+    value      float H x W: 1 snow / 0 no snow / NaN excluded
+               (PCA: also 0 < p < 1 for unsure pixels)
     valid      bool H x W, True = pixel used (not sky, not buildings)
     threshold  blue-band threshold that was used
+               (pca_snow_zoned: dict per zone)
+
+Default masks (white = masked object / zone), one of each kind per station in
+data/fixed_masks/<Station>/*_<Station>_<kind>_mask_clean.png, kind =
+    sky, perm_build                 (all functions)
+    foreground, background          (pca_snow_zoned only)
 """
+import warnings
 from pathlib import Path
 
 import numpy as np
 from PIL import Image
 
-from .config import ROOT, STATIONS, FILENAME_RE, FIX_MASK_DIR, webcam_path
+from .config import STATIONS, FILENAME_RE, FIX_MASK_DIR, webcam_path
 
 
 # ==========================================================================
 # Shared helpers
 # ==========================================================================
+def _station(filename):
+    """Station name derived from the webcam filename."""
+    m = FILENAME_RE.match(Path(filename).name)
+    if m is None or m["code"] not in STATIONS:
+        raise ValueError(f"Cannot derive station from filename: {filename}")
+    return STATIONS[m["code"]]
+
+
 def _fixed_mask(station, kind):
     """The one clean mask of this kind (e.g. 'sky', 'perm_build') in data/fixed_masks/<Station>/."""
     hits = sorted((FIX_MASK_DIR / station).glob(f"*_{station}_{kind}_mask_clean.png"))
@@ -34,44 +51,44 @@ def _fixed_mask(station, kind):
         raise FileNotFoundError(f"Expected one {kind} mask in {FIX_MASK_DIR / station}, found {len(hits)}")
     return hits[0]
 
+
+def _load_mask(path, is_white, shape, label):
+    """Load a two-value mask PNG as bool (True = the masked object / zone)."""
+    path = Path(path)
+    if not path.exists():
+        raise FileNotFoundError(path)
+    mask = np.asarray(Image.open(path).convert("L")) > 127
+    if not is_white:
+        mask = ~mask
+    if mask.shape != shape:
+        raise ValueError(f"{label} mask {mask.shape} and image {shape} differ in size")
+    return mask
+
+
 def load_image_and_mask(filename, sky_mask_path=None, sky_is_white=True,
                         buildings_mask_path=None, buildings_is_white=True):
     """Load the webcam image (path derived via config.webcam_path), the sky
-    mask and optionally a buildings mask. Returns (rgb uint8 HxWx3,
+    mask and the buildings mask. Returns (rgb uint8 HxWx3,
     valid bool HxW; True = not sky and not building).
-    Default sky mask: data/fixed_masks/<Station>/*_<Station>_sky_mask_clean.png
-    Buildings mask: only used if buildings_mask_path is given
-    (buildings_is_white=True -> white = building)."""
+    Default masks: data/fixed_masks/<Station>/*_<Station>_sky_mask_clean.png
+                   data/fixed_masks/<Station>/*_<Station>_perm_build_mask_clean.png
+    (is_white=True -> white = sky / building)."""
     filename = Path(filename).name
-    m = FILENAME_RE.match(filename)
-    if m is None or m["code"] not in STATIONS:
-        raise ValueError(f"Cannot derive station from filename: {filename}")
-    station = STATIONS[m["code"]]
+    station = _station(filename)
 
     img_path = webcam_path(filename)
     if not img_path.exists():
         raise FileNotFoundError(img_path)
     rgb = np.asarray(Image.open(img_path).convert("RGB"))
+    shape = rgb.shape[:2]
 
     if sky_mask_path is None:
         sky_mask_path = _fixed_mask(station, "sky")
-    sky = np.asarray(Image.open(sky_mask_path).convert("L")) > 127
-    valid = ~sky if sky_is_white else sky.copy()
-    if valid.shape != rgb.shape[:2]:
-        raise ValueError(f"Sky mask {valid.shape} and image {rgb.shape[:2]} differ in size")
+    valid = ~_load_mask(sky_mask_path, sky_is_white, shape, "Sky")
 
     if buildings_mask_path is None:
         buildings_mask_path = _fixed_mask(station, "perm_build")
-    elif not Path(buildings_mask_path).exists():
-        raise FileNotFoundError(buildings_mask_path)
-    buildings_mask_path = Path(buildings_mask_path)
-    if buildings_mask_path.exists():
-        bld = np.asarray(Image.open(buildings_mask_path).convert("L")) > 127
-        if not buildings_is_white:
-            bld = ~bld
-        if bld.shape != valid.shape:
-            raise ValueError(f"Buildings mask {bld.shape} and image {valid.shape} differ in size")
-        valid &= ~bld
+    valid &= ~_load_mask(buildings_mask_path, buildings_is_white, shape, "Buildings")
     return rgb, valid
 
 
@@ -158,35 +175,24 @@ def threshold_snow(filename, sky_mask_path=None, sky_is_white=True,
 # ==========================================================================
 # Algorithm 2: blue band + PCA
 # ==========================================================================
-def pca_snow(filename, sky_mask_path=None, sky_is_white=True,
-             buildings_mask_path=None, buildings_is_white=True,
-             min_value=127, window=5, thres_b_low=63, ps_cut=0.5,
-             shaded_margin=0.0, rock_ratio=1.0,
-             flip_pc2=False, flip_pc3=False):
-    """Haerer et al. (2016):
-    1. sunlit snow : blue >= blue-band threshold
-    2. shaded snow : PC2 - PC3 > shaded_margin and thres_b_low <= blue < threshold
-    3. sunny rock  : of the rest, blue < rock_ratio * red
-    4. the rest    : "unsure", linear snow probability from the blue band
-    `mask` counts unsure pixels as snow if p >= ps_cut.
-    Defaults (shaded_margin=0, rock_ratio=1) reproduce PRACTISE.m.
-
-    Extra keys: unsure (bool, decided only by the probability), loadings,
-    explained_variance (PCA)."""
-    rgb, valid = load_image_and_mask(filename, sky_mask_path, sky_is_white,
-                                     buildings_mask_path, buildings_is_white)
+def pca_classify(rgb, valid, min_value=127, window=5, thres_b_low=63, ps_cut=0.5,
+                 shaded_margin=0.0, rock_ratio=1.0, flip_pc2=False, flip_pc3=False,
+                 threshold=None):
+    """Core of the PCA method on an image array: classifies the pixels where
+    `valid` is True (threshold and PCA are computed from these pixels only).
+    threshold: use this blue-band threshold instead of computing one.
+    Returns the same dict as pca_snow."""
     px = rgb[valid].astype(np.int32)
     R, B = px[:, 0], px[:, 2]
 
-    th, _ = blue_band_threshold(B, min_value, window)
+    th = threshold if threshold is not None else blue_band_threshold(B, min_value, window)[0]
     isnow1 = B >= th                                        # sunlit snow
 
     S, V, var = pca_scores(px, flip_pc2, flip_pc3)
     shaded_cond = (S[:, 1] - S[:, 2] > shaded_margin) & (B >= thres_b_low)
     isnow2 = shaded_cond & (B < th)                         # shaded snow
     is_red = B < rock_ratio * R
-    irock = ~(shaded_cond | isnow1) & is_red                # sunny rock
-    iunsure = ~(shaded_cond | isnow1) & ~is_red             # unsure
+    iunsure = ~(shaded_cond | isnow1) & ~is_red             # unsure (rest = rock)
 
     flat = np.zeros(len(B), dtype=float)
     flat[isnow1 | isnow2] = 1.0
@@ -198,8 +204,8 @@ def pca_snow(filename, sky_mask_path=None, sky_is_white=True,
     value[valid] = flat
     unsure = np.zeros(valid.shape, dtype=bool)
     unsure[valid] = iunsure & (flat > 0)
-    
-    cat = np.full(valid.shape, -1, dtype=np.int8)       # -1 = masked (sky, buildings)
+
+    cat = np.full(valid.shape, -1, dtype=np.int8)       # -1 = excluded
     flat_cat = np.zeros(len(B), dtype=np.int8)          # 0 = rock
     flat_cat[isnow1] = 1                                # 1 = sunlit snow
     flat_cat[isnow2] = 2                                # 2 = shaded snow
@@ -218,3 +224,111 @@ def pca_snow(filename, sky_mask_path=None, sky_is_white=True,
             "explained_variance": var,
             "category": cat,
             "pc_diff": pc_diff}
+
+
+def pca_snow(filename, sky_mask_path=None, sky_is_white=True,
+             buildings_mask_path=None, buildings_is_white=True,
+             min_value=127, window=5, thres_b_low=63, ps_cut=0.5,
+             shaded_margin=0.0, rock_ratio=1.0,
+             flip_pc2=False, flip_pc3=False):
+    """Haerer et al. (2016):
+    1. sunlit snow : blue >= blue-band threshold
+    2. shaded snow : PC2 - PC3 > shaded_margin and thres_b_low <= blue < threshold
+    3. sunny rock  : of the rest, blue < rock_ratio * red
+    4. the rest    : "unsure", linear snow probability from the blue band
+    `mask` counts unsure pixels as snow if p >= ps_cut.
+    Defaults (shaded_margin=0, rock_ratio=1) reproduce PRACTISE.m.
+    shaded_margin=1 and ps_cut=1 reproduce threshold_snow.
+
+    Extra keys: unsure (bool, decided only by the probability), loadings,
+    explained_variance (PCA), category (int8: -1 excluded, 0 rock,
+    1 sunlit, 2 shaded, 3 unsure), pc_diff (PC2 - PC3, NaN excluded)."""
+    rgb, valid = load_image_and_mask(filename, sky_mask_path, sky_is_white,
+                                     buildings_mask_path, buildings_is_white)
+    return pca_classify(rgb, valid, min_value, window, thres_b_low, ps_cut,
+                        shaded_margin, rock_ratio, flip_pc2, flip_pc3)
+
+
+# ==========================================================================
+# Algorithm 3: PCA per zone (foreground / background)
+# ==========================================================================
+def pca_snow_zoned(filename, fg_params=None, bg_params=None, shared_threshold=False,
+                   sky_mask_path=None, sky_is_white=True,
+                   buildings_mask_path=None, buildings_is_white=True,
+                   fg_mask_path=None, bg_mask_path=None, zones_are_white=True,
+                   max_gap=0.01):
+    """pca_snow run separately on the foreground and the background zone, with
+    its own parameters, threshold and PCA per zone, merged into one result.
+
+    fg_params, bg_params : dicts of pca_snow parameters (min_value, window,
+        thres_b_low, ps_cut, shaded_margin, rock_ratio, flip_pc2, flip_pc3);
+        missing keys use the pca_snow defaults.
+        Threshold only for a zone: {"shaded_margin": 1, "ps_cut": 1}.
+    shared_threshold : True -> one blue-band threshold from both zones together
+        (min_value and window from fg_params), used in both zones.
+    fg_mask_path, bg_mask_path : zone masks (white = zone if zones_are_white);
+        default data/fixed_masks/<Station>/*_<Station>_foreground_mask_clean.png
+        and ..._background_mask_clean.png
+    max_gap : warn if more than this share of the valid pixels lies in neither
+        zone. Gap pixels are excluded (NaN, like sky). Overlapping zones -> error.
+
+    Returns the pca_snow keys merged over both zones, except:
+        threshold, loadings, explained_variance : dicts per zone
+        zone  : int8 H x W, -1 excluded, 0 foreground, 1 background
+        valid : pixels in either zone (not sky, not buildings, not gap)"""
+    fg_params, bg_params = dict(fg_params or {}), dict(bg_params or {})
+    rgb, valid = load_image_and_mask(filename, sky_mask_path, sky_is_white,
+                                     buildings_mask_path, buildings_is_white)
+    shape = valid.shape
+    station = _station(filename)
+    if fg_mask_path is None:
+        fg_mask_path = _fixed_mask(station, "foreground")
+    if bg_mask_path is None:
+        bg_mask_path = _fixed_mask(station, "background")
+    fg = _load_mask(fg_mask_path, zones_are_white, shape, "Foreground") & valid
+    bg = _load_mask(bg_mask_path, zones_are_white, shape, "Background") & valid
+
+    overlap = fg & bg
+    if overlap.any():
+        raise ValueError(f"Foreground and background masks overlap in {overlap.sum()} pixels")
+    gap = valid & ~fg & ~bg
+    if gap.sum() > max_gap * valid.sum():
+        warnings.warn(f"{gap.sum() / valid.sum():.1%} of the valid pixels are in neither zone "
+                      f"and are excluded")
+
+    if shared_threshold:
+        th, _ = blue_band_threshold(rgb[..., 2][fg | bg],
+                                    fg_params.get("min_value", 127), fg_params.get("window", 5))
+        fg_params["threshold"] = bg_params["threshold"] = th
+
+    value = np.full(shape, np.nan)
+    unsure = np.zeros(shape, dtype=bool)
+    category = np.full(shape, -1, dtype=np.int8)
+    pc_diff = np.full(shape, np.nan)
+    zone = np.full(shape, -1, dtype=np.int8)
+    ps_cut = np.zeros(shape)
+    thresholds, loadings, variances = {}, {}, {}
+
+    for z, (name, zmask, params) in enumerate([("foreground", fg, fg_params),
+                                               ("background", bg, bg_params)]):
+        if not zmask.any():
+            warnings.warn(f"{name} zone has no valid pixels; skipped")
+            continue
+        r = pca_classify(rgb, zmask, **params)
+        value[zmask] = r["value"][zmask]
+        unsure[zmask] = r["unsure"][zmask]
+        category[zmask] = r["category"][zmask]
+        pc_diff[zmask] = r["pc_diff"][zmask]
+        zone[zmask] = z
+        ps_cut[zmask] = params.get("ps_cut", 0.5)
+        thresholds[name] = r["threshold"]
+        loadings[name] = r["loadings"]
+        variances[name] = r["explained_variance"]
+
+    used = fg | bg
+    mask = np.zeros(shape, dtype=bool)
+    mask[used] = value[used] >= ps_cut[used]
+    return {"mask": mask, "value": value, "valid": used, "unsure": unsure,
+            "threshold": thresholds, "loadings": loadings,
+            "explained_variance": variances, "category": category,
+            "pc_diff": pc_diff, "zone": zone}
