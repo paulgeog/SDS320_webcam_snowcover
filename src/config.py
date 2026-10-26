@@ -10,7 +10,7 @@ WEBCAM_DIR = Path(os.environ["WEBCAM_DIR"])
 LABELLED_DIR = WEBCAM_DIR / "weather_classifier"
 OUTPUT_DIR = ROOT / "data" / "outputs"
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-SKY_MASK_DIR = ROOT / "data" / "sky_masks"
+FIX_MASK_DIR = ROOT / "data" / "fixed_masks"
 
 STATIONS = {
     "7050-890711": "Tschuggen",
