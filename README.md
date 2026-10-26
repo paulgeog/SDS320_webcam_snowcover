@@ -12,6 +12,67 @@ Due to a licensing agreement, webcam imagery from Roundshot cannot be uploaded t
     a)  `webcam_path`: you can refer to any webcam image using this function if you pass the image name (it already contains all the information needed to get the path). Example usage: `img = Image.open(webcam_path("7050-890711_20260225_1110UTC.jpg"))`  
 
     b)  `output_path`: creates a path to the `data/outputs` folder within this repository. Example usage: `mask.save(output_path("7050-890711_20260225_1110UTC_mask.png"))`
+### 1.2 Environment
+With this notebook's proprietary environment, all deendencies are taken care of:
+1. **Create and activate the environment**:
+
+   ```bash
+   conda env create -f environment.yml
+   conda activate <env-name>
+   ```
+
+   If you already have the environment, update it instead:
+
+   ```bash
+   conda env update -f environment.yml --prune
+   ```
+2. **activate the environment**:
+   ```bash
+   git activate <env-name>
+   ```
+### 1.2 Nbstripout
+This repository only stores notebooks **without outputs**. Outputs are removed automatically at commit time by [nbstripout](https://github.com/kynan/nbstripout); your local notebooks keep their outputs. The rule itself is defined in `.gitattributes`, but each clone has to activate it once.
+
+#### Setup (once per clone)
+
+1. **Create and activate the environment** (this installs nbstripout):
+
+   ```bash
+   conda env create -f environment.yml
+   conda activate <env-name>
+   ```
+
+   If you already have the environment, update it instead:
+
+   ```bash
+   conda env update -f environment.yml --prune
+   ```
+
+2. **Activate the filter** from the root of the repository:
+
+   ```bash
+   nbstripout --install
+   ```
+
+   This registers the filter in your local `.git/config`. That file is not pushed, so this step is required in every clone.
+
+3. **Check that the filter is active:**
+
+   ```bash
+   nbstripout --status
+   ```
+
+   The output should say that nbstripout is installed in the repository.
+
+### Working with notebooks
+
+- Run and save notebooks as usual. `git diff` and your commits will not include outputs or execution counts.
+- If you committed notebooks *before* activating the filter, re-stage them so the outputs are removed:
+
+  ```bash
+  git add --renormalize .
+  git commit -m "Remove notebook outputs"
+  ```
 
 ## 2. Image Classifier
 The first part of this project concerned itself with a simple image classification: fog, clouds, sunny or night. This labelling could then be used later as a means to decide what to do with each image or how to treat it (e.g. amend model parameters based on the weather or leave an image out of evaluation entirely due to fog).  
