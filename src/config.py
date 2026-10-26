@@ -28,7 +28,7 @@ def webcam_path(filename: str) -> Path:
 def output_path(filename: str, folder: Path = OUTPUT_DIR, by_station: bool = True) -> Path:
     """Where to save an output file.
     Default: data/outputs/<Station>/filename.
-    folder=SKY_MASK_DIR, by_station=False -> data/sky_masks/filename."""
+    folder=FIX_MASK_DIR -> data/fixed_masks/<Station>/filename."""
     m = FILENAME_RE.match(filename)
     if m is None or m["code"] not in STATIONS:
         raise ValueError(f"Cannot derive station from filename: {filename}")

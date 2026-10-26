@@ -21,18 +21,25 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-from .config import ROOT, STATIONS, FILENAME_RE, webcam_path
+from .config import ROOT, STATIONS, FILENAME_RE, FIX_MASK_DIR, webcam_path
 
 
 # ==========================================================================
 # Shared helpers
 # ==========================================================================
+def _fixed_mask(station, kind):
+    """The one clean mask of this kind (e.g. 'sky', 'perm_build') in data/fixed_masks/<Station>/."""
+    hits = sorted((FIX_MASK_DIR / station).glob(f"*_{station}_{kind}_mask_clean.png"))
+    if len(hits) != 1:
+        raise FileNotFoundError(f"Expected one {kind} mask in {FIX_MASK_DIR / station}, found {len(hits)}")
+    return hits[0]
+
 def load_image_and_mask(filename, sky_mask_path=None, sky_is_white=True,
                         buildings_mask_path=None, buildings_is_white=True):
     """Load the webcam image (path derived via config.webcam_path), the sky
     mask and optionally a buildings mask. Returns (rgb uint8 HxWx3,
     valid bool HxW; True = not sky and not building).
-    Default sky mask: data/sky_masks/<Station>_sky_mask_clean.png
+    Default sky mask: data/fixed_masks/<Station>/*_<Station>_sky_mask_clean.png
     Buildings mask: only used if buildings_mask_path is given
     (buildings_is_white=True -> white = building)."""
     filename = Path(filename).name
@@ -47,14 +54,14 @@ def load_image_and_mask(filename, sky_mask_path=None, sky_is_white=True,
     rgb = np.asarray(Image.open(img_path).convert("RGB"))
 
     if sky_mask_path is None:
-        sky_mask_path = ROOT / "data" / "sky_masks" / f"{station}_sky_mask_clean.png"
+        sky_mask_path = _fixed_mask(station, "sky")
     sky = np.asarray(Image.open(sky_mask_path).convert("L")) > 127
     valid = ~sky if sky_is_white else sky.copy()
     if valid.shape != rgb.shape[:2]:
         raise ValueError(f"Sky mask {valid.shape} and image {rgb.shape[:2]} differ in size")
 
     if buildings_mask_path is None:
-        buildings_mask_path = ROOT / "data" / "perm_build_masks" / f"{station}_perm_build_mask_clean.png"
+        buildings_mask_path = _fixed_mask(station, "perm_build")
     elif not Path(buildings_mask_path).exists():
         raise FileNotFoundError(buildings_mask_path)
     buildings_mask_path = Path(buildings_mask_path)
