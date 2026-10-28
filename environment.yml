@@ -27,11 +27,16 @@ dependencies:
   # General scientific Python
   - numpy
   - pandas
-  - matplotlib
+  - matplotlib-base
   - scikit-learn
   - scikit-image
   - tqdm
   - requests
+  - python-dotenv
+
+    # Label editing
+  - napari>=0.5
+  - pyside6
 
   # Cloud/data access
   - boto3
@@ -40,12 +45,14 @@ dependencies:
   - pystac-client
   - planetary-computer
 
+
   # Use Pip for the GeoAI and specific rendering tools
   - pip:
     - geoai-py
     - torch
     - torchgeo
     - torchvision
+    - lightning
     - segment-geospatial
     - folium
     - leafmap
