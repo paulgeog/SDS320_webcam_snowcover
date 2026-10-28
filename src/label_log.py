@@ -6,7 +6,7 @@ label_log.py - save snow labels as versioned PNGs and log how each was made.
     path, version = save_label(fn, label, method="pca", params=params,
                                station="Tschuggen", weather="sunny", score=3)
 
-Label PNG : single-channel uint8, 0 = no snow, 1 = snow, 255 = ignore,
+Label PNG : single-channel uint8, 0 = no snow, 1 = snow, 2 = clouds, 255 = ignore,
             saved as <OUTPUT_DIR>/labels/<image stem>_label_vNN.png (local only).
 Log CSV   : <ROOT>/logs/label_log.csv, one row per export, never overwritten.
             Holds no imagery, so it can live in the repo.
@@ -65,7 +65,7 @@ def save_label(image, label, method, params, station="", weather="", score=None,
     label = np.asarray(label)
     if label.dtype != np.uint8 or label.ndim != 2:
         raise ValueError(f"label must be a 2D uint8 array, got {label.dtype} {label.shape}")
-    if not set(np.unique(label)) <= {0, 1, 255}:
+    if not set(np.unique(label)) <= {0, 1, 2, 255}:
         raise ValueError(f"unexpected label values: {np.unique(label)}")
 
     log = load_log(log_path)
