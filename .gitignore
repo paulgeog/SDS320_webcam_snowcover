@@ -1,6 +1,7 @@
 # specific files
 data/
 .env
+To-Do.md
 
 # Byte-compiled / optimized / DLL files
 __pycache__/

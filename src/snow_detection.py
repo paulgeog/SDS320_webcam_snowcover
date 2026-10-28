@@ -230,7 +230,7 @@ def pca_snow(filename, sky_mask_path=None, sky_is_white=True,
              buildings_mask_path=None, buildings_is_white=True,
              min_value=127, window=5, thres_b_low=63, ps_cut=0.5,
              shaded_margin=0.0, rock_ratio=1.0,
-             flip_pc2=False, flip_pc3=False):
+             flip_pc2=False, flip_pc3=False, threshold=None):
     """Haerer et al. (2016):
     1. sunlit snow : blue >= blue-band threshold
     2. shaded snow : PC2 - PC3 > shaded_margin and thres_b_low <= blue < threshold
@@ -245,8 +245,10 @@ def pca_snow(filename, sky_mask_path=None, sky_is_white=True,
     1 sunlit, 2 shaded, 3 unsure), pc_diff (PC2 - PC3, NaN excluded)."""
     rgb, valid = load_image_and_mask(filename, sky_mask_path, sky_is_white,
                                      buildings_mask_path, buildings_is_white)
-    return pca_classify(rgb, valid, min_value, window, thres_b_low, ps_cut,
-                        shaded_margin, rock_ratio, flip_pc2, flip_pc3)
+    return pca_classify(rgb, valid, min_value=min_value, window=window,
+                       thres_b_low=thres_b_low, ps_cut=ps_cut,
+                       shaded_margin=shaded_margin, rock_ratio=rock_ratio,
+                       flip_pc2=flip_pc2, flip_pc3=flip_pc3, threshold=threshold)
 
 
 # ==========================================================================
