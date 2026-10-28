@@ -82,3 +82,9 @@ If this script is used to retrain the model, plese not that you should delete `c
 `weather_classifier.ipynb`contains the entire script with which the image recognition classifier was trained. The data used to train it was stored locally and accessed through the config.py pipeline described above.  
 
 The trained model checkpoints are stored in `data/outputs/weather_classifier/models`
+
+## 3. Workflow
+1. Weather classifier: A weather classifier was trained on manually labelled webcam images to differentiate between clouds, sunny, fog and night (`weather_classifier.ipynb`).
+2. Labelling exploration: using PCA and threshold methods, some webcam images were used to tinker around with the algorithms (`labelling.ipynb`)
+3. Label creation: Labels were semi-automatically created (`label_creation2.ipynb`).
+4. Manual label correction: Labels were manually corrected, if during label creation, a misclassification has been detected (`label_editing.ipynb`).
