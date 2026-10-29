@@ -8,6 +8,7 @@ load_dotenv(ROOT / ".env")  # explicit path, so it works from notebooks in any f
 
 WEBCAM_DIR = Path(os.environ["WEBCAM_DIR"])
 LABEL_DIR = Path(os.environ["LABEL_DIR"])
+TRAIN_DIR = Path(os.environ["TRAIN_DIR"])
 LABELLED_DIR = WEBCAM_DIR / "weather_classifier"
 OUTPUT_DIR = ROOT / "data" / "outputs"
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)

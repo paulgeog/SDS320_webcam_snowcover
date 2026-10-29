@@ -60,6 +60,7 @@ def load_model(checkpoint: str | None = None) -> TimmClassifier:
         model_name=MODEL_NAME,
         num_classes=len(CLASSES),
         in_channels=3,
+        pretrained=False,
         map_location=DEVICE,
     )
     return model.eval().to(DEVICE)
