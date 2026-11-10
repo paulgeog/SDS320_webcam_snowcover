@@ -14,6 +14,9 @@ OUTPUT_DIR = ROOT / "data" / "outputs"
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 FIX_MASK_DIR = ROOT / "data" / "fixed_masks"
 
+def dataset_dir (name: str):
+    DATASET_DIR = TRAIN_DIR / name
+
 STATIONS = {
     "7050-890711": "Tschuggen",
     # add further cameras here if used later
