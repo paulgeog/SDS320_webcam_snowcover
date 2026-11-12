@@ -44,7 +44,7 @@ DEVICE = "mps" if torch.backends.mps.is_available() else "cpu"
 def find_best_checkpoint(model_dir: Path = DEFAULT_MODEL_DIR) -> Path:
     """Return the checkpoint with the highest val_acc in its file name
     (files are named like resnet50_04_0.9612.ckpt; last.ckpt is ignored)."""
-    pattern = re.compile(r"_(\d+\.\d+)\.ckpt$")
+    pattern = re.compile(r"[_=](\d+\.\d+)(?:-v\d+)?\.ckpt$")
     ckpts = [p for p in Path(model_dir).glob("*.ckpt") if pattern.search(p.name)]
     if not ckpts:
         raise FileNotFoundError(f"No checkpoint found in {model_dir}")
