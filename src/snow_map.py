@@ -46,6 +46,7 @@ import io
 import json
 import shutil
 import subprocess
+import time
 import warnings
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -235,6 +236,7 @@ def load_geometry(surf, max_range=5000, min_grazing_deg=5, burn_max_footprint=30
         geom["panel_png"] = png.read_bytes()
         geom["settings"] = settings
         geom["cache_stem"] = cache_dir / name
+        geom["tile_zmin"] = int(tile_zoom[0])
         print(f"geometry from cache: {npz.name}")
         return geom
 
@@ -367,7 +369,8 @@ def _build_geometry(surf, max_range, min_grazing_deg, burn_max_footprint,
 
     return dict(
         merc_cell=m_cell, merc_pix=m_pix.astype(np.uint32), merc_shape=np.array(m_shape),
-        merc_tx0=tx0, merc_ty0=ty0, merc_res=res_m, merc_x0=x0, merc_y0=y0, tile_zmax=zmax, lookup_zoom=lookup_zoom,
+        merc_tx0=tx0, merc_ty0=ty0, merc_res=res_m, merc_x0=x0, merc_y0=y0,
+        tile_zmax=zmax, lookup_zoom=lookup_zoom,
         lv95_cell=lv_cell, lv95_pix=lv_pix.astype(np.uint32), lv95_shape=np.array(lv_shape),
         lv95_e0=e0, lv95_n1=n1, res_fine=res_fine,
         agg_cell=agg_cell.astype(np.uint32), agg_pix=agg_pix.astype(np.uint32),
@@ -461,8 +464,10 @@ def write_tiles(grid, geom, tile_dir, layer="classes", workers=8, zmin=None):
     """Write XYZ tiles {z}/{x}/{y}.png (paletted PNGs) of one layer for zooms zmin..zmax.
     Tiles without any drawn pixel are skipped. The folder is replaced."""
     tile_dir = Path(tile_dir)
-    if tile_dir.exists():
-        shutil.rmtree(tile_dir)
+    old = None
+    if tile_dir.exists():          # move aside, delete after writing (deleting directly can fail on macOS)
+        old = tile_dir.with_name(f"{tile_dir.name}_old_{time.time_ns()}")
+        tile_dir.rename(old)
     drawn = LAYERS[layer]
     pal, alpha = _palette(drawn)
     lut = np.zeros(256, bool)
@@ -491,6 +496,8 @@ def write_tiles(grid, geom, tile_dir, layer="classes", workers=8, zmin=None):
 
     with ThreadPoolExecutor(max_workers=workers) as ex:
         list(ex.map(save, jobs))
+    for d in tile_dir.parent.glob(f"{tile_dir.name}_old_*"):        # this and earlier leftovers
+        shutil.rmtree(d, ignore_errors=True)
     print(f"{layer}: {len(jobs):,} tiles (zoom {zmin}-{zmax})")
     return len(jobs)
 
@@ -566,7 +573,7 @@ def _swisstopo(layer, name, zmin, show=False):
 
 
 def interactive_map(geom, grid, img_name, photo_path, out_dir, snow_frac=None, tile_dirs=None,
-                    lens_px=180, lens_zoom=2):
+                    lens_px=180, lens_zoom=2, surf=None, reverse_step=2):
     """Folium map: swisstopo base maps, 1 m layers from tiles (relative folders next to the HTML),
     grey 'not observed', optional coarse snow fraction, webcam marker, and the webcam image below
     the map with the cursor position marked in it.
@@ -574,7 +581,9 @@ def interactive_map(geom, grid, img_name, photo_path, out_dir, snow_frac=None, t
     out_dir: folder of the HTML; the overlay PNGs are written there and embedded.
     tile_dirs: {"classes": "tiles_classes", "buildings": "<path>"}, paths relative to the HTML.
     lens_px, lens_zoom: diameter (screen pixels) and magnification (relative to the full-resolution
-    photo) of the magnifier at the marked position in the webcam image."""
+    photo) of the magnifier at the marked position in the webcam image.
+    surf: the surface map; if given, the cursor on the webcam image is also marked on the map
+    (cross and circle), from a pixel -> map lookup sampled every reverse_step pixels."""
     import folium
     from matplotlib.colors import LinearSegmentedColormap
     from pyproj import Transformer
@@ -582,17 +591,26 @@ def interactive_map(geom, grid, img_name, photo_path, out_dir, snow_frac=None, t
     zmin, zmax = geom["tile_zmin"], geom["tile_zmax"]
     cam_lon, cam_lat = Transformer.from_crs("EPSG:2056", "EPSG:4326", always_xy=True) \
         .transform(geom["cam_e"], geom["cam_n"])
+    out_dir = Path(out_dir)
+    uri, bounds = not_observed_overlay(grid, geom, out_dir / "not_observed.png")
+    (s, w), (n, e) = bounds
     fmap = folium.Map(location=[cam_lat, cam_lon], zoom_start=14, tiles=None,
-                      min_zoom=zmin, max_zoom=20, height="65%")
+                      min_zoom=zmin, max_zoom=20, height="65%",
+                      max_bounds=True, min_lat=s, max_lat=n, min_lon=w, max_lon=e)   # no panning away
 
     _swisstopo("ch.swisstopo.pixelkarte-grau", "swisstopo grey", zmin, show=True).add_to(fmap)
     _swisstopo("ch.swisstopo.pixelkarte-farbe", "swisstopo colour", zmin).add_to(fmap)
     _swisstopo("ch.swisstopo.swissimage", "SWISSIMAGE aerial", zmin).add_to(fmap)
 
-    out_dir = Path(out_dir)
-    uri, bounds = not_observed_overlay(grid, geom, out_dir / "not_observed.png")
-    folium.raster_layers.ImageOverlay(uri, bounds=bounds, name="not observed", opacity=0.85,
-                                      pixelated=True).add_to(fmap)
+    # not observed: the grid as an image, plus grey far beyond it so its edges are never visible
+    pad = 5                                                          # degrees
+    grey = folium.FeatureGroup(name="not observed").add_to(fmap)
+    folium.raster_layers.ImageOverlay(uri, bounds=bounds, opacity=0.85, pixelated=True).add_to(grey)
+    folium.Polygon(
+        locations=[[[s - pad, w - pad], [s - pad, e + pad], [n + pad, e + pad], [n + pad, w - pad]],
+                   [[s, w], [n, w], [n, e], [s, e]]],               # outer ring, grid as a hole
+        stroke=False, fill=True, fill_color="#808080", fill_opacity=0.85, interactive=False,
+    ).add_to(grey)
     if snow_frac is not None:
         cmap = LinearSegmentedColormap.from_list("snow", ["saddlebrown", "cyan"])
         uri, bounds = coarse_overlay(snow_frac, geom, cmap, 0, 1, out_dir / "snow_fraction.png")
@@ -610,11 +628,42 @@ def interactive_map(geom, grid, img_name, photo_path, out_dir, snow_frac=None, t
     folium.Marker([cam_lat, cam_lon], tooltip=f"webcam {img_name}",
                   icon=folium.Icon(color="red", icon="camera")).add_to(fmap)
     folium.LayerControl(collapsed=False).add_to(fmap)
-    _add_webcam_panel(fmap, geom, img_name, photo_path, lens_px, lens_zoom)
+    reverse = _reverse_lookup(surf, geom, reverse_step) if surf is not None else None
+    _add_webcam_panel(fmap, geom, img_name, photo_path, lens_px, lens_zoom, reverse)
     return fmap
 
 
-def _add_webcam_panel(fmap, geom, img_name, photo_path, lens_px=180, lens_zoom=2):
+def _png24_b64(v):
+    """uint32 values < 2**24 as an RGB PNG (base64)."""
+    rgb = np.stack([(v >> 16) & 255, (v >> 8) & 255, v & 255], axis=-1).astype(np.uint8)
+    buf = io.BytesIO()
+    Image.fromarray(rgb).save(buf, format="PNG")
+    return base64.b64encode(buf.getvalue()).decode()
+
+
+def _reverse_lookup(surf, geom, step=2):
+    """Image pixel -> Web Mercator position, every step-th pixel, for marking the map from the
+    webcam image. Two RGB PNGs (x and y, 0.1 m steps from an origin just outside the grid, +1;
+    0 = no terrain: sky, nearer than 10 m or beyond max_range)."""
+    from pyproj import Transformer
+
+    e = surf["lv95_e"][::step, ::step].astype(np.float64)
+    n = surf["lv95_n"][::step, ::step].astype(np.float64)
+    ok = (surf["valid_mask"][::step, ::step] & np.isfinite(e) & np.isfinite(n)
+          & (surf["range_m"][::step, ::step] <= geom["settings"]["max_range"]))
+    X, Y = np.zeros_like(e), np.zeros_like(n)
+    X[ok], Y[ok] = Transformer.from_crs("EPSG:2056", "EPSG:3857", always_xy=True).transform(e[ok], n[ok])
+    xo, yo = float(geom["merc_x0"]) - 1000, float(geom["merc_y0"]) + 1000
+    vx = np.where(ok, np.round((X - xo) * 10) + 1, 0)
+    vy = np.where(ok, np.round((yo - Y) * 10) + 1, 0)
+    ok &= (vx > 0) & (vx < 2 ** 24) & (vy > 0) & (vy < 2 ** 24)
+    vx = np.where(ok, vx, 0).astype(np.uint32)
+    vy = np.where(ok, vy, 0).astype(np.uint32)
+    return {"x": _png24_b64(vx), "y": _png24_b64(vy), "xo": xo, "yo": yo,
+            "step": step, "shape": vx.shape}
+
+
+def _add_webcam_panel(fmap, geom, img_name, photo_path, lens_px=180, lens_zoom=2, reverse=None):
     import folium
 
     H, W = (int(v) for v in geom["img_shape"])
@@ -623,6 +672,7 @@ def _add_webcam_panel(fmap, geom, img_name, photo_path, lens_px=180, lens_zoom=2
     p_rows, p_cols = -(-int(geom["merc_shape"][0]) // s), -(-int(geom["merc_shape"][1]) // s)
     photo = base64.b64encode(Path(photo_path).read_bytes()).decode()
     lookup = base64.b64encode(geom["panel_png"]).decode()
+    rev = reverse or {"x": "", "y": "", "xo": 0.0, "yo": 0.0, "step": 1, "shape": (0, 0)}
 
     panel = f"""
 <div id="webcam-panel" style="background:#222; padding:4px 0;">
@@ -630,7 +680,7 @@ def _add_webcam_panel(fmap, geom, img_name, photo_path, lens_px=180, lens_zoom=2
     <img id="webcam-img" src="data:image/jpeg;base64,{photo}" style="width:100%; display:block;">
     <canvas id="webcam-canvas" style="position:absolute; left:0; top:0; width:100%; height:100%; pointer-events:none;"></canvas>
   </div>
-  <div id="webcam-info" style="color:#ddd; font:13px monospace; padding:3px 8px;">{img_name} – move the cursor over the map</div>
+  <div id="webcam-info" style="color:#ddd; font:13px monospace; padding:3px 8px;">{img_name} – move the cursor over the map{" or the image" if reverse else ""}</div>
 </div>
 """
     script = f"""
@@ -670,7 +720,7 @@ window.addEventListener("load", function() {{
     }}
   }}
 
-  function draw(col, row) {{
+  function draw(col, row, lens = true) {{
     const dpr = window.devicePixelRatio || 1;
     const cw = img.clientWidth, ch = img.clientHeight;
     cv.width = Math.round(cw * dpr); cv.height = Math.round(ch * dpr);
@@ -680,15 +730,17 @@ window.addEventListener("load", function() {{
     const x = (col + 0.5) * cw / W, y = (row + 0.5) * ch / H;
 
     // magnifier: the photo around the pixel, enlarged, in a circle
-    const s = LENS / ZOOM;                              // side of the cropped square in image pixels
-    ctx.save();
-    ctx.beginPath(); ctx.arc(x, y, LENS / 2, 0, 2 * Math.PI); ctx.clip();
-    ctx.fillStyle = "#222"; ctx.fillRect(x - LENS / 2, y - LENS / 2, LENS, LENS);
-    ctx.imageSmoothingEnabled = false;
-    blit(ctx, col + 0.5 - s / 2, row + 0.5 - s / 2, s, x - LENS / 2, y - LENS / 2, LENS);
-    ctx.restore();
-    ctx.strokeStyle = "white"; ctx.lineWidth = 2; ctx.globalAlpha = 0.9;
-    ctx.beginPath(); ctx.arc(x, y, LENS / 2, 0, 2 * Math.PI); ctx.stroke();
+    if (lens) {{
+      const s = LENS / ZOOM;                            // side of the cropped square in image pixels
+      ctx.save();
+      ctx.beginPath(); ctx.arc(x, y, LENS / 2, 0, 2 * Math.PI); ctx.clip();
+      ctx.fillStyle = "#222"; ctx.fillRect(x - LENS / 2, y - LENS / 2, LENS, LENS);
+      ctx.imageSmoothingEnabled = false;
+      blit(ctx, col + 0.5 - s / 2, row + 0.5 - s / 2, s, x - LENS / 2, y - LENS / 2, LENS);
+      ctx.restore();
+      ctx.strokeStyle = "white"; ctx.lineWidth = 2; ctx.globalAlpha = 0.9;
+      ctx.beginPath(); ctx.arc(x, y, LENS / 2, 0, 2 * Math.PI); ctx.stroke();
+    }}
 
     // cross and circle on top
     ctx.strokeStyle = "red";
@@ -718,6 +770,59 @@ window.addEventListener("load", function() {{
   }});
   map.on("mouseout", () => draw(-1, -1));
   window.addEventListener("resize", () => draw(-1, -1));
+
+  // ---- image -> map: cursor on the webcam image, cross and circle on the map
+  const RW = {rev["shape"][1]}, RH = {rev["shape"][0]}, STEP = {rev["step"]};
+  if (RW > 0) {{
+    const XO = {rev["xo"]!r}, YO = {rev["yo"]!r};
+    let rx = null, ry = null;
+    function decode(b64, done) {{
+      const im = new Image();
+      im.onload = () => {{
+        const c = document.createElement("canvas"); c.width = RW; c.height = RH;
+        const ctx = c.getContext("2d"); ctx.drawImage(im, 0, 0);
+        done(ctx.getImageData(0, 0, RW, RH).data);
+      }};
+      im.src = "data:image/png;base64," + b64;
+    }}
+    decode("{rev["x"]}", d => rx = d);
+    decode("{rev["y"]}", d => ry = d);
+
+    const pane = map.createPane("cursorPane");
+    pane.style.zIndex = 650; pane.style.pointerEvents = "none";
+    const mark = L.layerGroup().addTo(map);
+    function showOnMap(lat, lng) {{
+      mark.clearLayers();
+      if (lat === null) return;
+      const b = map.getBounds();
+      const line = {{pane: "cursorPane", color: "red", weight: 1, opacity: 0.6, interactive: false}};
+      L.polyline([[lat, b.getWest()], [lat, b.getEast()]], line).addTo(mark);
+      L.polyline([[b.getSouth(), lng], [b.getNorth(), lng]], line).addTo(mark);
+      L.circleMarker([lat, lng], {{pane: "cursorPane", radius: 7, color: "red", weight: 2,
+                                   fill: false, interactive: false}}).addTo(mark);
+    }}
+
+    img.addEventListener("mousemove", ev => {{
+      if (!rx || !ry) return;
+      const col = Math.min(W - 1, Math.floor(ev.offsetX / img.clientWidth * W));
+      const row = Math.min(H - 1, Math.floor(ev.offsetY / img.clientHeight * H));
+      draw(col, row, false);
+      const i = (Math.min(RH - 1, Math.floor(row / STEP)) * RW + Math.min(RW - 1, Math.floor(col / STEP))) * 4;
+      const vx = rx[i] * 65536 + rx[i + 1] * 256 + rx[i + 2];
+      const vy = ry[i] * 65536 + ry[i + 1] * 256 + ry[i + 2];
+      if (vx > 0 && vy > 0) {{
+        const x = XO + (vx - 1) / 10, y = YO - (vy - 1) / 10;
+        const lng = x / R * 180 / Math.PI;
+        const lat = (2 * Math.atan(Math.exp(y / R)) - Math.PI / 2) * 180 / Math.PI;
+        showOnMap(lat, lng);
+        info.textContent = `image row ${{row}}, column ${{col}}  →  ${{lat.toFixed(5)}}, ${{lng.toFixed(5)}}`;
+      }} else {{
+        showOnMap(null);
+        info.textContent = `image row ${{row}}, column ${{col}}  →  no terrain on the map (sky, nearer than 10 m or beyond the range)`;
+      }}
+    }});
+    img.addEventListener("mouseleave", () => {{ draw(-1, -1); showOnMap(null); }});
+  }}
 }});
 """
     fmap.get_root().html.add_child(folium.Element(panel))
