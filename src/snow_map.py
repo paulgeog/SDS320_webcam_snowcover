@@ -1,4 +1,4 @@
-# File made by Claude (Anthropic)
+# code written by Claude (Anthropic)
 
 """
 snow_map.py - snow cover map from a segmentation prediction and the camera's

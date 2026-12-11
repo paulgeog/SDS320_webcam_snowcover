@@ -1,4 +1,4 @@
-# file created by Claude (Anthropic)
+# code written by Claude (Anthropic)
 
 """Run the trained weather/daytime classifier (ResNet50, GeoAI TimmClassifier).
 

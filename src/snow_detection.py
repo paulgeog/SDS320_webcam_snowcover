@@ -1,4 +1,4 @@
-# file made by Claude (Anthropic)
+# code written by Claude (Anthropic)
 
 """
 snow_detection.py - algorithmic first-level snow masks for webcam images,

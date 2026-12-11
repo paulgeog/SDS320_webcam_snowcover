@@ -1,3 +1,5 @@
+# Code partly made with the help of Claude (Anthropic)
+
 """
 Shared evaluation code for the segmentation models.
 

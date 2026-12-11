@@ -1,3 +1,5 @@
+# code partly made with the help of Claude (Anthropic)
+
 """
 predict.py - one webcam image -> class probabilities and the per-pixel layers of the snow map.
 
