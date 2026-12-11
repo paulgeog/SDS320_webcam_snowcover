@@ -19,10 +19,11 @@ def dataset_dir(name: str):
 
 STATIONS = {
     "7050-890711": "Tschuggen",
+    "8898-3d15d8": "Prodkamm"
     # add further cameras here if used later
 }
 
-FILENAME_RE = re.compile(r"^(?P<code>\d+-\d+)_(?P<year>\d{4})(?P<month>\d{2})(?P<day>\d{2})_")
+FILENAME_RE = re.compile(r"^(?P<code>\d+-[0-9a-f]+)_(?P<year>\d{4})(?P<month>\d{2})(?P<day>\d{2})_")
 
 def webcam_path(filename: str) -> Path:
     """Full path to a raw webcam image, derived from the filename alone."""

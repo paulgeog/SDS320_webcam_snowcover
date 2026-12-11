@@ -19,6 +19,9 @@ each image is then mapped with a single array lookup.
     building_tiles(geom)                           # fixed buildings layer, once per geometry
 
 Class values on the map: 0 not observed, 1 no snow, 2 snow, 3 cloud/fog.
+Continuous layers (snow probability, uncertainty; see src/predict.py) are mapped the same way:
+encode_unit stores [0, 1] as 1..255 (0 = no value), map_layer puts them on the tile grid and
+write_tiles(layer="snow_prob" / "uncertainty") draws them with the colour ramps in RAMPS.
 Buildings are a separate, fixed map layer (value 4 in the GeoTIFF): the permanent buildings
 mask projected onto the map, independent of the image.
 
@@ -44,6 +47,7 @@ import base64
 import hashlib
 import io
 import json
+import os
 import shutil
 import subprocess
 import time
@@ -109,10 +113,12 @@ def load_prediction(img_name, dataset, run_name):
     return pred
 
 
-def building_mask(img_name, shape=(800, ORIG_WIDTH)):
-    """Permanent buildings mask of the image's station (True = building)."""
+def building_mask(img_name=None, shape=(800, ORIG_WIDTH), station=None):
+    """Permanent buildings mask of the image's station (True = building).
+    Give station directly for file names without the webcam code (e.g. Tschuggen-2026_1205_154000.jpg)."""
     from .snow_detection import _fixed_mask, _load_mask
-    station = STATIONS[FILENAME_RE.match(Path(img_name).name)["code"]]
+    if station is None:
+        station = STATIONS[FILENAME_RE.match(Path(img_name).name)["code"]]
     return _load_mask(_fixed_mask(station, "perm_build"), True, shape, "perm_build")
 
 
@@ -406,6 +412,14 @@ def map_image(geom, cls):
     return {"grid": grid, "counts": counts, "snow_frac": snow_frac}
 
 
+def map_layer(geom, values):
+    """Any per-pixel uint8 layer (H, W) on the Web Mercator grid of the tiles (0 where not seen),
+    e.g. encode_unit(snow probability)."""
+    grid = np.zeros(geom["merc_shape"], np.uint8)
+    grid.ravel()[geom["merc_cell"]] = values.ravel()[geom["merc_pix"]]
+    return grid
+
+
 def lv95_raster(geom, cls, buildings=True):
     """Class raster on the LV95 fine grid (for the GeoTIFF export); buildings as value 4."""
     out = np.zeros(geom["lv95_shape"], np.uint8)
@@ -428,6 +442,28 @@ def save_geotiff(path, raster, geom):
         dst.write_colormap(1, {0: (0, 0, 0, 0), **{k: (*c, 255) for k, c in CLASS_COLOURS.items()}})
 
 
+def lv95_layer(geom, values):
+    """Any per-pixel uint8 layer (H, W) on the LV95 fine grid, 0 where no pixel sees the cell."""
+    out = np.zeros(geom["lv95_shape"], np.uint8)
+    out.ravel()[geom["lv95_cell"]] = values.ravel()[geom["lv95_pix"]]
+    return out
+
+
+def save_geotiff_unit(path, raster, geom):
+    """A layer in [0, 1] stored as encode_unit values (1 byte per cell, 0 = no data) in an LV95
+    GeoTIFF with scale and offset, so QGIS / GDAL read the values as 0..1."""
+    import rasterio
+    from rasterio.transform import from_origin
+
+    with rasterio.open(path, "w", driver="GTiff", height=raster.shape[0], width=raster.shape[1],
+                       count=1, dtype="uint8", crs="EPSG:2056", nodata=0,
+                       transform=from_origin(geom["lv95_e0"], geom["lv95_n1"], geom["res_fine"], geom["res_fine"]),
+                       compress="deflate", tiled=True, sparse_ok=True) as dst:
+        dst.write(raster, 1)
+        dst.scales = (1 / 254,)                     # value = (stored - 1) / 254
+        dst.offsets = (-1 / 254,)
+
+
 # ==========================================================================
 # Tiles
 # ==========================================================================
@@ -436,13 +472,60 @@ LAYERS = {
     "buildings": {4},
 }
 
+# Continuous layers: values in [0, 1] stored as uint8 1..255 (encode_unit), 0 = no data.
+# Colour stops (value, RGB) and an opacity ramp (value -> alpha 0..1).
+RAMPS = {
+    "snow_prob": {"stops": [(0.0, (139, 69, 19)), (0.5, (240, 240, 240)), (1.0, (0, 190, 230))],
+                  "alpha": lambda v: 1.0},
+    "uncertainty": {"stops": [(0.0, (255, 69, 0)), (1.0, (255, 69, 0))],
+                    "alpha": lambda v: v},          # sure = transparent, coin toss = opaque
+}
 
-def _palette(drawn):
+
+def encode_unit(x):
+    """Values in [0, 1] (NaN = no data) as uint8 1..255, 0 = no data."""
+    v = np.zeros(x.shape, np.uint8)
+    ok = np.isfinite(x)
+    v[ok] = 1 + np.round(np.clip(x[ok], 0, 1) * 254).astype(np.uint8)
+    return v
+
+
+def _ramp_colour(stops, v):
+    for (v0, c0), (v1, c1) in zip(stops[:-1], stops[1:]):
+        if v <= v1:
+            t = 0 if v1 == v0 else (v - v0) / (v1 - v0)
+            return tuple(int(round(a + t * (b - a))) for a, b in zip(c0, c1))
+    return stops[-1][1]
+
+
+def _palette(layer):
+    """(palette, transparency bytes) of a tile layer: class colours or a continuous ramp."""
     pal, alpha = [], []
-    for k in range(256):
-        pal += list(CLASS_COLOURS.get(k, (0, 0, 0)))
-        alpha.append(255 if k in drawn else 0)
+    if layer in RAMPS:
+        r = RAMPS[layer]
+        pal += [0, 0, 0]
+        alpha.append(0)                                         # 0 = no data
+        for k in range(1, 256):
+            v = (k - 1) / 254
+            pal += list(_ramp_colour(r["stops"], v))
+            alpha.append(int(round(255 * r["alpha"](v))))
+    else:
+        drawn = LAYERS[layer]
+        for k in range(256):
+            pal += list(CLASS_COLOURS.get(k, (0, 0, 0)))
+            alpha.append(255 if k in drawn else 0)
     return pal, bytes(alpha)
+
+
+def _css_ramp(layer, steps=11):
+    """CSS linear-gradient of a ramp, for the legend (alpha included)."""
+    r = RAMPS[layer]
+    cols = []
+    for i in range(steps):
+        v = i / (steps - 1)
+        c = _ramp_colour(r["stops"], v)
+        cols.append(f"rgba({c[0]},{c[1]},{c[2]},{r['alpha'](v):.2f}) {v * 100:.0f}%")
+    return "linear-gradient(to right, " + ", ".join(cols) + ")"
 
 
 def _level(grid, s, ty0, tx0):
@@ -468,10 +551,8 @@ def write_tiles(grid, geom, tile_dir, layer="classes", workers=8, zmin=None):
     if tile_dir.exists():          # move aside, delete after writing (deleting directly can fail on macOS)
         old = tile_dir.with_name(f"{tile_dir.name}_old_{time.time_ns()}")
         tile_dir.rename(old)
-    drawn = LAYERS[layer]
-    pal, alpha = _palette(drawn)
-    lut = np.zeros(256, bool)
-    lut[list(drawn)] = True
+    pal, alpha = _palette(layer)
+    lut = np.frombuffer(alpha, np.uint8) > 0          # values that are drawn (not fully transparent)
     zmax = geom["tile_zmax"]
     zmin = geom["tile_zmin"] if zmin is None else zmin
 
@@ -500,6 +581,73 @@ def write_tiles(grid, geom, tile_dir, layer="classes", workers=8, zmin=None):
         shutil.rmtree(d, ignore_errors=True)
     print(f"{layer}: {len(jobs):,} tiles (zoom {zmin}-{zmax})")
     return len(jobs)
+
+
+NOT_OBSERVED_TILE = "grey.png"          # shown for every tile that has no file (errorTileUrl)
+
+
+def not_observed_tiles(grid, geom, tile_dir, workers=8, zmin=None):
+    """The grey 'not observed' layer as XYZ tiles from the same grid and the same sampling as the
+    other layers, so its edges line up with them at every zoom.
+
+    Writing every grey tile would fill the whole bounding box, so only tiles that contain an edge
+    are written. Fully observed tiles are one transparent PNG (hard links), fully unobserved tiles
+    are not written at all: the map shows tile_dir/grey.png for every tile without a file, which
+    also covers everything outside the grid."""
+    tile_dir = Path(tile_dir)
+    if tile_dir.exists():
+        old = tile_dir.with_name(f"{tile_dir.name}_old_{time.time_ns()}")
+        tile_dir.rename(old)
+    tile_dir.mkdir(parents=True)
+    pal = [*NOT_OBSERVED_COLOUR] + [0, 0, 0] * 255
+    alpha = bytes([255] + [0] * 255)                  # 0 = not observed -> grey, everything else clear
+
+    def png(block, path):
+        im = Image.fromarray(np.ascontiguousarray(block))
+        im.putpalette(pal)
+        im.save(path, transparency=alpha, compress_level=1)
+
+    png(np.zeros((_TILE, _TILE), np.uint8), tile_dir / NOT_OBSERVED_TILE)
+    clear = tile_dir / "clear.png"
+    png(np.ones((_TILE, _TILE), np.uint8), clear)
+
+    zmax = geom["tile_zmax"]
+    zmin = geom["tile_zmin"] if zmin is None else zmin
+    edge_jobs, clear_jobs = [], []
+    for z in range(zmax, zmin - 1, -1):
+        s = 2 ** (zmax - z)
+        arr, tx_l, ty_l = (grid, geom["merc_tx0"], geom["merc_ty0"]) if s == 1 else \
+            _level(grid, s, geom["merc_ty0"], geom["merc_tx0"])
+        nty, ntx = arr.shape[0] // _TILE, arr.shape[1] // _TILE
+        grey = (arr == 0).reshape(nty, _TILE, ntx, _TILE)
+        any_grey, all_grey = grey.any(axis=(1, 3)), grey.all(axis=(1, 3))
+        for j, i in zip(*np.nonzero(any_grey & ~all_grey)):
+            edge_jobs.append((z, tx_l + i, ty_l + j, arr[j * _TILE:(j + 1) * _TILE, i * _TILE:(i + 1) * _TILE]))
+        for j, i in zip(*np.nonzero(~any_grey)):
+            clear_jobs.append((z, tx_l + i, ty_l + j))
+
+    def save_edge(job):
+        z, x, y, block = job
+        path = tile_dir / str(z) / str(x) / f"{y}.png"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        png(block, path)
+
+    def save_clear(job):
+        z, x, y = job
+        path = tile_dir / str(z) / str(x) / f"{y}.png"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.link(clear, path)
+        except OSError:
+            shutil.copyfile(clear, path)
+
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        list(ex.map(save_edge, edge_jobs))
+        list(ex.map(save_clear, clear_jobs))
+    for d in tile_dir.parent.glob(f"{tile_dir.name}_old_*"):
+        shutil.rmtree(d, ignore_errors=True)
+    print(f"not observed: {len(edge_jobs):,} edge tiles, {len(clear_jobs):,} clear tiles (zoom {zmin}-{zmax})")
+    return len(edge_jobs) + len(clear_jobs)
 
 
 def building_tiles(geom, rebuild=False):
@@ -565,72 +713,324 @@ def coarse_overlay(arr, geom, cmap, vmin, vmax, path):
     return str(path), [[float(south), float(west)], [float(north), float(east)]]
 
 
-def _swisstopo(layer, name, zmin, show=False):
+# swisstopo WMTS layers (EPSG:3857): (layer id, name, format, highest native zoom)
+BASE_MAPS = [
+    ("ch.swisstopo.pixelkarte-grau", "swisstopo grey", "jpeg", 18),
+    ("ch.swisstopo.pixelkarte-farbe", "swisstopo colour", "jpeg", 18),
+    ("ch.swisstopo.pixelkarte-farbe-winter", "swisstopo winter", "jpeg", 18),
+    ("ch.swisstopo.swissimage", "SWISSIMAGE aerial", "jpeg", 18),
+    ("ch.swisstopo.swissalti3d-reliefschattierung", "swissALTI3D hillshade", "png", 17),
+]
+SWISSTOPO_OVERLAYS = [            # (layer id, name, format, highest native zoom, z-index of its pane)
+    ("ch.swisstopo.hangneigung-ueber_30", "slope over 30°", "png", 17, 300),       # under the grey and the snow layers
+    ("ch.swisstopo.swisstlm3d-wald", "forest (swissTLM3D)", "png", 17, 457),      # over the snow layers, under the buildings
+]
+
+LAYER_NAMES = {
+    "classes": "classes",
+    "snow_prob": "snow probability",
+    "uncertainty": "uncertainty",
+    "buildings": "buildings",
+}
+LAYER_Z = {"classes": 450, "snow_prob": 452, "uncertainty": 455, "buildings": 460}   # grey: 400
+DEFAULT_SHOW = {"classes": True, "snow_prob": False, "uncertainty": False, "buildings": True}
+DEFAULT_OPACITY = {"base": 1.0, "swisstopo overlay": 0.6, "not observed": 0.85,
+                   "classes": 0.8, "snow_prob": 0.8, "uncertainty": 0.9, "buildings": 0.8}
+
+
+def _swisstopo(layer, name, zmin, show=False, fmt="jpeg", max_native=18, overlay=False, opacity=1.0, pane=None):
     import folium
     return folium.TileLayer(
-        tiles=f"https://wmts.geo.admin.ch/1.0.0/{layer}/default/current/3857/{{z}}/{{x}}/{{y}}.jpeg",
-        attr="© swisstopo", name=name, min_zoom=zmin, max_zoom=20, max_native_zoom=18, show=show)
+        tiles=f"https://wmts.geo.admin.ch/1.0.0/{layer}/default/current/3857/{{z}}/{{x}}/{{y}}.{fmt}",
+        attr="© swisstopo", name=name, min_zoom=zmin, max_zoom=20, max_native_zoom=max_native,
+        show=show, overlay=overlay, opacity=opacity, **({"pane": pane} if pane else {}))
 
 
 def interactive_map(geom, grid, img_name, photo_path, out_dir, snow_frac=None, tile_dirs=None,
-                    lens_px=180, lens_zoom=2, surf=None, reverse_step=2):
+                    lens_px=180, lens_zoom=2, surf=None, reverse_step=2,
+                    photo_shift=(0, 0), show=None, opacity=None, layer_names=None,
+                    swisstopo_overlays=True, controls=True, info=None, class_labels=None):
     """Folium map: swisstopo base maps, 1 m layers from tiles (relative folders next to the HTML),
     grey 'not observed', optional coarse snow fraction, webcam marker, and the webcam image below
     the map with the cursor position marked in it.
 
     out_dir: folder of the HTML; the overlay PNGs are written there and embedded.
-    tile_dirs: {"classes": "tiles_classes", "buildings": "<path>"}, paths relative to the HTML.
+    tile_dirs: {layer: folder}, paths relative to the HTML. Layers: "classes", "snow_prob",
+      "uncertainty", "buildings" (drawn in this order, buildings on top), and "not_observed"
+      (from not_observed_tiles; without it, the grey layer is one coarser image as before).
     lens_px, lens_zoom: diameter (screen pixels) and magnification (relative to the full-resolution
-    photo) of the magnifier at the marked position in the webcam image.
+      photo) of the magnifier at the marked position in the webcam image.
     surf: the surface map; if given, the cursor on the webcam image is also marked on the map
-    (cross and circle), from a pixel -> map lookup sampled every reverse_step pixels."""
+      (cross and circle), from a pixel -> map lookup sampled every reverse_step pixels.
+    photo_path, photo_shift: the photo shown below the map, at any size, and the (dx, dy) shift that
+      was applied to it (resized to 4260 x 800) to line it up with the surface map. The original
+      high-resolution photo gives a sharper magnifier.
+    show, opacity, layer_names: per layer, override DEFAULT_SHOW, DEFAULT_OPACITY, LAYER_NAMES.
+    controls: one panel with the base maps, and visibility, opacity and legend per layer.
+    info: {"title": ..., "lines": [...]} shown in a box at the top left and as the page title
+      (what the map shows: single image or fusion, date and time; see predict.caption).
+    class_labels: legend names of the classes, overriding CLASS_NAMES (e.g. for a fused day)."""
     import folium
     from matplotlib.colors import LinearSegmentedColormap
     from pyproj import Transformer
 
+    show = {**DEFAULT_SHOW, **(show or {})}
+    opacity = {**DEFAULT_OPACITY, **(opacity or {})}
+    names = {**LAYER_NAMES, **(layer_names or {})}
     zmin, zmax = geom["tile_zmin"], geom["tile_zmax"]
     cam_lon, cam_lat = Transformer.from_crs("EPSG:2056", "EPSG:4326", always_xy=True) \
         .transform(geom["cam_e"], geom["cam_n"])
     out_dir = Path(out_dir)
-    uri, bounds = not_observed_overlay(grid, geom, out_dir / "not_observed.png")
+    tile_dirs = dict(tile_dirs or {})
+    grey_dir = tile_dirs.pop("not_observed", None)
+    bounds = _merc_bounds(geom, grid.shape)
     (s, w), (n, e) = bounds
+    m_lat, m_lon = 0.2 * (n - s), 0.2 * (e - w)          # room to pan past the edges of the grid
     fmap = folium.Map(location=[cam_lat, cam_lon], zoom_start=14, tiles=None,
                       min_zoom=zmin, max_zoom=20, height="65%",
-                      max_bounds=True, min_lat=s, max_lat=n, min_lon=w, max_lon=e)   # no panning away
+                      max_bounds=True, min_lat=s - m_lat, max_lat=n + m_lat,
+                      min_lon=w - m_lon, max_lon=e + m_lon)   # no panning far away
 
-    _swisstopo("ch.swisstopo.pixelkarte-grau", "swisstopo grey", zmin, show=True).add_to(fmap)
-    _swisstopo("ch.swisstopo.pixelkarte-farbe", "swisstopo colour", zmin).add_to(fmap)
-    _swisstopo("ch.swisstopo.swissimage", "SWISSIMAGE aerial", zmin).add_to(fmap)
+    sliders = []                         # (label, [js variables], legend html, initial opacity, shown at start)
+    base = [_swisstopo(lid, name, zmin, show=(i == 0), fmt=fmt, max_native=mz, opacity=opacity["base"])
+            for i, (lid, name, fmt, mz) in enumerate(BASE_MAPS)]
+    for b in base:
+        b.add_to(fmap)
+    base_rows = [(name, b.get_name()) for (_, name, _, _), b in zip(BASE_MAPS, base)]
+    if swisstopo_overlays:
+        for i, (lid, name, fmt, mz, z) in enumerate(SWISSTOPO_OVERLAYS):
+            folium.map.CustomPane(f"swisstopo_overlay_{i}", z_index=z).add_to(fmap)
+            t = _swisstopo(lid, name, zmin, fmt=fmt, max_native=mz, overlay=True,
+                           opacity=opacity["swisstopo overlay"], pane=f"swisstopo_overlay_{i}")
+            t.add_to(fmap)
+            sliders.append((name, [t.get_name()], "", opacity["swisstopo overlay"], False))
 
-    # not observed: the grid as an image, plus grey far beyond it so its edges are never visible
-    pad = 5                                                          # degrees
-    grey = folium.FeatureGroup(name="not observed").add_to(fmap)
-    folium.raster_layers.ImageOverlay(uri, bounds=bounds, opacity=0.85, pixelated=True).add_to(grey)
-    folium.Polygon(
-        locations=[[[s - pad, w - pad], [s - pad, e + pad], [n + pad, e + pad], [n + pad, w - pad]],
-                   [[s, w], [n, w], [n, e], [s, e]]],               # outer ring, grid as a hole
-        stroke=False, fill=True, fill_color="#808080", fill_opacity=0.85, interactive=False,
-    ).add_to(grey)
+    if grey_dir is not None:
+        # not observed as tiles (not_observed_tiles): same grid and sampling as the other layers;
+        # tiles without a file (fully grey, and everything outside the grid) show grey.png
+        folium.map.CustomPane("not_observed", z_index=400).add_to(fmap)
+        grey_t = folium.TileLayer(tiles=f"{grey_dir}/{{z}}/{{x}}/{{y}}.png", attr="webcam snow map",
+                                  name="not observed", overlay=True, opacity=opacity["not observed"],
+                                  min_zoom=zmin, max_zoom=20, max_native_zoom=zmax, pane="not_observed",
+                                  error_tile_url=f"{grey_dir}/{NOT_OBSERVED_TILE}")
+        grey_t.add_to(fmap)
+        grey_vars = [grey_t.get_name()]
+    else:
+        # older version: the grid as one image (every 4th cell), plus grey far beyond it
+        uri, _ = not_observed_overlay(grid, geom, out_dir / "not_observed.png")
+        pad = 5                                                          # degrees
+        grey = folium.FeatureGroup(name="not observed").add_to(fmap)
+        grey_img = folium.raster_layers.ImageOverlay(uri, bounds=bounds, opacity=opacity["not observed"],
+                                                     pixelated=True)
+        grey_img.add_to(grey)
+        grey_frame = folium.Polygon(
+            locations=[[[s - pad, w - pad], [s - pad, e + pad], [n + pad, e + pad], [n + pad, w - pad]],
+                       [[s, w], [n, w], [n, e], [s, e]]],               # outer ring, grid as a hole
+            stroke=False, fill=True, fill_color="#808080", fill_opacity=opacity["not observed"],
+            interactive=False,
+        )
+        grey_frame.add_to(grey)
+        grey_vars = [grey_img.get_name(), grey_frame.get_name()]
+    sliders.append(("not observed", grey_vars,
+                    _swatch(NOT_OBSERVED_COLOUR, "sky, hidden, out of range"), opacity["not observed"], True))
     if snow_frac is not None:
         cmap = LinearSegmentedColormap.from_list("snow", ["saddlebrown", "cyan"])
         uri, bounds = coarse_overlay(snow_frac, geom, cmap, 0, 1, out_dir / "snow_fraction.png")
-        folium.raster_layers.ImageOverlay(uri, bounds=bounds, name=f"snow fraction ({geom['res_coarse']:g} m)",
-                                          opacity=0.8, pixelated=True, show=False).add_to(fmap)
-    folium.map.CustomPane("snow_classes", z_index=450).add_to(fmap)     # above the grey (400)
-    folium.map.CustomPane("snow_buildings", z_index=460).add_to(fmap)   # buildings on top
-    names = {"classes": "classes (no snow / snow / cloud-fog)", "buildings": "buildings"}
-    for layer, folder in (tile_dirs or {}).items():
-        folium.TileLayer(tiles=f"{folder}/{{z}}/{{x}}/{{y}}.png", attr="webcam snow map",
-                         name=names.get(layer, layer), overlay=True, opacity=0.8,
-                         min_zoom=zmin, max_zoom=20, max_native_zoom=zmax,
-                         pane=f"snow_{layer}").add_to(fmap)
+        sf = folium.raster_layers.ImageOverlay(uri, bounds=bounds, name=f"snow fraction ({geom['res_coarse']:g} m)",
+                                               opacity=0.8, pixelated=True, show=False)
+        sf.add_to(fmap)
+        sliders.append((f"snow fraction ({geom['res_coarse']:g} m)", [sf.get_name()], "", 0.8, False))
+
+    legends = {
+        "classes": "".join(_swatch(CLASS_COLOURS[k], {**CLASS_NAMES, **(class_labels or {})}[k]) for k in (1, 2, 3)),
+        "buildings": _swatch(CLASS_COLOURS[4], "permanent buildings"),
+        "snow_prob": _colour_bar("snow_prob", "no snow", "snow"),
+        "uncertainty": _colour_bar("uncertainty", "sure", "coin toss"),
+    }
+    for layer in sorted(tile_dirs, key=lambda k: LAYER_Z.get(k, 470)):
+        pane = f"snow_{layer}"
+        folium.map.CustomPane(pane, z_index=LAYER_Z.get(layer, 470)).add_to(fmap)
+        t = folium.TileLayer(tiles=f"{tile_dirs[layer]}/{{z}}/{{x}}/{{y}}.png", attr="webcam snow map",
+                             name=names.get(layer, layer), overlay=True, show=show.get(layer, True),
+                             opacity=opacity.get(layer, 0.8), min_zoom=zmin, max_zoom=20,
+                             max_native_zoom=zmax, pane=pane)
+        t.add_to(fmap)
+        sliders.append((names.get(layer, layer), [t.get_name()], legends.get(layer, ""), opacity.get(layer, 0.8),
+                        show.get(layer, True)))
 
     folium.Marker([cam_lat, cam_lon], tooltip=f"webcam {img_name}",
                   icon=folium.Icon(color="red", icon="camera")).add_to(fmap)
-    folium.LayerControl(collapsed=False).add_to(fmap)
+    if info:
+        _add_info_box(fmap, info)
+    if controls:
+        _add_layer_panel(fmap, base_rows, opacity["base"], sliders)
+    else:
+        folium.LayerControl(collapsed=False).add_to(fmap)
     reverse = _reverse_lookup(surf, geom, reverse_step) if surf is not None else None
-    _add_webcam_panel(fmap, geom, img_name, photo_path, lens_px, lens_zoom, reverse)
+    _add_webcam_panel(fmap, geom, img_name, photo_path, lens_px, lens_zoom, reverse, photo_shift)
     return fmap
+
+
+def _swatch(rgb, label):
+    return (f'<div class="sm-leg"><span style="display:inline-block;width:12px;height:12px;'
+            f'background:rgb{tuple(rgb)};margin-right:5px;vertical-align:-2px;"></span>{label}</div>')
+
+
+def _colour_bar(layer, left, right):
+    return (f'<div class="sm-leg"><div style="height:10px;background:{_css_ramp(layer)};'
+            f'border:1px solid #bbb;"></div><div style="display:flex;justify-content:space-between;">'
+            f'<span>{left}</span><span>0.5</span><span>{right}</span></div></div>')
+
+
+def _add_info_box(fmap, info):
+    """What the map shows (title and lines), in a box at the top left and as the page title."""
+    import folium
+    from html import escape
+    html = (f'<div style="font-weight:bold;font-size:13px;">{escape(info["title"])}</div>'
+            + "".join(f'<div style="margin-top:2px;">{escape(l)}</div>' for l in info.get("lines", [])))
+    script = f"""
+window.addEventListener("load", function() {{
+  const map = {fmap.get_name()};
+  document.title = {json.dumps(info["title"])};
+  const Info = L.Control.extend({{
+    options: {{position: "topleft"}},
+    onAdd: function() {{
+      const div = L.DomUtil.create("div", "");
+      div.style.cssText = "background: rgba(255,255,255,0.94); padding: 6px 9px; font: 11px sans-serif; " +
+                          "border-radius: 4px; box-shadow: 0 1px 4px rgba(0,0,0,0.3); max-width: 340px;";
+      div.innerHTML = {json.dumps(html)};
+      L.DomEvent.disableClickPropagation(div);
+      return div;
+    }}
+  }});
+  new Info().addTo(map);
+}});
+"""
+    fmap.get_root().script.add_child(folium.Element(script))
+
+
+def _add_layer_panel(fmap, base_rows, base_opacity, sliders):
+    """One panel (top right) instead of folium's layer list: the base maps as radio buttons with one
+    opacity slider, and for each overlay a checkbox (visible or not), an opacity slider and its legend.
+    base_rows: [(name, js variable)], the first one is shown at the start;
+    sliders: [(label, [js variables], legend html, opacity, shown at the start)].
+    The panel sets which layers are on the map at the start (folium's show=False only works
+    together with its own layer list). Tile and image layers take setOpacity; the grey frame
+    (a polygon) takes fillOpacity."""
+    import folium
+    js_base = ", ".join("{name: %s, layer: %s}" % (json.dumps(n), v) for n, v in base_rows)
+    js_rows = ",\n    ".join(
+        "{label: %s, layers: [%s], legend: %s, value: %d, show: %s}"
+        % (json.dumps(lab), ", ".join(vs), json.dumps(leg), round(v * 100), "true" if sh else "false")
+        for lab, vs, leg, v, sh in sliders)
+    script = f"""
+window.addEventListener("load", function() {{
+  const map = {fmap.get_name()};
+  const base = [{js_base}];
+  const baseValue = {round(base_opacity * 100)};
+  const rows = [
+    {js_rows}
+  ];
+  const style = document.createElement("style");
+  style.textContent = `
+    .sm-box {{ background: rgba(255,255,255,0.94); padding: 6px 8px; font: 11px sans-serif;
+              border-radius: 4px; box-shadow: 0 1px 4px rgba(0,0,0,0.3); width: 200px;
+              max-height: calc(65vh - 30px); overflow-y: auto; }}
+    .sm-box .sm-title {{ font-weight: bold; margin: 2px 0 3px; }}
+    .sm-sec {{ font-weight: bold; margin: 6px 0 2px; border-top: 1px solid #ddd; padding-top: 4px; }}
+    .sm-row {{ margin: 3px 0 6px; }}
+    .sm-row input[type=range] {{ width: 100%; margin: 1px 0; }}
+    .sm-head {{ display: flex; justify-content: space-between; align-items: center; }}
+    .sm-head label, .sm-base label {{ cursor: pointer; }}
+    .sm-base label {{ display: block; margin: 1px 0; }}
+    .sm-leg {{ margin: 1px 0; color: #333; }}
+    .sm-toggle {{ cursor: pointer; float: right; color: #666; font-weight: normal; }}
+    .sm-fold {{ cursor: pointer; user-select: none; }}
+    .sm-cur {{ float: right; font-weight: normal; color: #555; }}`;
+  document.head.appendChild(style);
+
+  // start: first base map and the overlays with show: true on the map, everything else off
+  base.forEach((b, i) => {{ if (i === 0) map.addLayer(b.layer); else if (map.hasLayer(b.layer)) map.removeLayer(b.layer); }});
+  rows.forEach(r => r.layers.forEach(l => {{ if (r.show) map.addLayer(l); else if (map.hasLayer(l)) map.removeLayer(l); }}));
+
+  function setOpacity(layer, v) {{
+    if (layer instanceof L.Polygon) layer.setStyle({{fillOpacity: v}});
+    else if (layer.setOpacity) layer.setOpacity(v);
+  }}
+  function slider(parent, value, onInput) {{
+    const head = parent.querySelector(".sm-head span.sm-pct");
+    const input = L.DomUtil.create("input", "", parent);
+    input.type = "range"; input.min = 0; input.max = 100; input.value = value;
+    input.addEventListener("input", () => {{ head.textContent = input.value + "%"; onInput(input.value / 100); }});
+    return input;
+  }}
+
+  const Panel = L.Control.extend({{
+    options: {{position: "topright"}},
+    onAdd: function() {{
+      const div = L.DomUtil.create("div", "sm-box");
+      div.innerHTML = '<div class="sm-title">Layers<span class="sm-toggle">hide</span></div>';
+      const body = L.DomUtil.create("div", "", div);
+
+      // base maps: one at a time, one opacity for all; collapsed, the heading shows the current one
+      const bHead = L.DomUtil.create("div", "sm-sec sm-fold", body);
+      const bBody = L.DomUtil.create("div", "", body);
+      bBody.style.display = "none";
+      const bName = () => (base.find(b => map.hasLayer(b.layer)) || {{name: ""}}).name;
+      const bLabel = () => {{
+        const open = bBody.style.display !== "none";
+        bHead.innerHTML = (open ? "\\u25BE Base map" : "\\u25B8 Base map") + `<span class="sm-cur">${{open ? "" : bName()}}</span>`;
+      }};
+      bHead.addEventListener("click", () => {{
+        bBody.style.display = bBody.style.display === "none" ? "" : "none";
+        bLabel();
+      }});
+      const radios = L.DomUtil.create("div", "sm-base", bBody);
+      base.forEach((b, i) => {{
+        const lab = L.DomUtil.create("label", "", radios);
+        lab.innerHTML = `<input type="radio" name="sm-base"> ${{b.name}}`;
+        const r = lab.querySelector("input");
+        r.checked = map.hasLayer(b.layer);
+        r.addEventListener("change", () => {{
+          base.forEach(o => {{ if (map.hasLayer(o.layer)) map.removeLayer(o.layer); }});
+          map.addLayer(b.layer);
+        }});
+      }});
+      const bRow = L.DomUtil.create("div", "sm-row", bBody);
+      bRow.innerHTML = `<div class="sm-head"><span>opacity</span><span class="sm-pct">${{baseValue}}%</span></div>`;
+      slider(bRow, baseValue, v => base.forEach(b => setOpacity(b.layer, v)));
+      bLabel();
+
+      // overlays: visible or not, opacity, legend
+      L.DomUtil.create("div", "sm-sec", body).textContent = "Layers";
+      rows.forEach(r => {{
+        const row = L.DomUtil.create("div", "sm-row", body);
+        row.innerHTML = `<div class="sm-head"><label><input type="checkbox"> ${{r.label}}</label>` +
+                        `<span class="sm-pct">${{r.value}}%</span></div>`;
+        const cb = row.querySelector("input");
+        cb.checked = r.layers.some(l => map.hasLayer(l));
+        cb.addEventListener("change", () => r.layers.forEach(l => {{
+          if (cb.checked) map.addLayer(l); else if (map.hasLayer(l)) map.removeLayer(l);
+        }}));
+        slider(row, r.value, v => r.layers.forEach(l => setOpacity(l, v)));
+        if (r.legend) row.insertAdjacentHTML("beforeend", r.legend);
+      }});
+
+      const toggle = div.querySelector(".sm-toggle");
+      toggle.addEventListener("click", () => {{
+        const hidden = body.style.display === "none";
+        body.style.display = hidden ? "" : "none";
+        toggle.textContent = hidden ? "hide" : "show";
+      }});
+      L.DomEvent.disableClickPropagation(div);
+      L.DomEvent.disableScrollPropagation(div);
+      return div;
+    }}
+  }});
+  new Panel().addTo(map);
+}});
+"""
+    fmap.get_root().script.add_child(folium.Element(script))
 
 
 def _png24_b64(v):
@@ -663,10 +1063,18 @@ def _reverse_lookup(surf, geom, step=2):
             "step": step, "shape": vx.shape}
 
 
-def _add_webcam_panel(fmap, geom, img_name, photo_path, lens_px=180, lens_zoom=2, reverse=None):
+def _add_webcam_panel(fmap, geom, img_name, photo_path, lens_px=180, lens_zoom=2, reverse=None,
+                      photo_shift=(0, 0)):
+    """The photo below the map. All lookups are in model pixels (4260 x 800, after the shift);
+    the photo can have any size: a model pixel (col, row) is shown at the photo position of
+    ((col - dx) mod W, row - dy), scaled to the photo's size."""
     import folium
 
     H, W = (int(v) for v in geom["img_shape"])
+    DX, DY = (int(v) for v in photo_shift)
+    with Image.open(photo_path) as im:
+        PW, PH = im.size
+        mime = Image.MIME.get(im.format, "image/jpeg")
     s = 2 ** (geom["tile_zmax"] - geom["lookup_zoom"])
     res = geom["merc_res"] * s
     p_rows, p_cols = -(-int(geom["merc_shape"][0]) // s), -(-int(geom["merc_shape"][1]) // s)
@@ -677,7 +1085,7 @@ def _add_webcam_panel(fmap, geom, img_name, photo_path, lens_px=180, lens_zoom=2
     panel = f"""
 <div id="webcam-panel" style="background:#222; padding:4px 0;">
   <div style="position:relative; width:100%;">
-    <img id="webcam-img" src="data:image/jpeg;base64,{photo}" style="width:100%; display:block;">
+    <img id="webcam-img" src="data:{mime};base64,{photo}" style="width:100%; display:block;">
     <canvas id="webcam-canvas" style="position:absolute; left:0; top:0; width:100%; height:100%; pointer-events:none;"></canvas>
   </div>
   <div id="webcam-info" style="color:#ddd; font:13px monospace; padding:3px 8px;">{img_name} – move the cursor over the map{" or the image" if reverse else ""}</div>
@@ -687,7 +1095,9 @@ def _add_webcam_panel(fmap, geom, img_name, photo_path, lens_px=180, lens_zoom=2
 window.addEventListener("load", function() {{
   document.body.appendChild(document.getElementById("webcam-panel"));   // below the map
   const map = {fmap.get_name()};
-  const W = {W}, H = {H};
+  map.invalidateSize();                  // the map's size changed when the panel moved below it
+  const W = {W}, H = {H};                  // model pixels (lookups)
+  const PW = {PW}, PH = {PH}, DX = {DX}, DY = {DY};   // photo size and the shift applied to it
   const X0 = {float(geom["merc_x0"])!r}, Y0 = {float(geom["merc_y0"])!r}, RES = {float(res)!r}, LW = {p_cols}, LH = {p_rows};
   const R = {float(_R)!r};
   const LENS = {int(lens_px)}, ZOOM = {float(lens_zoom)!r};   // magnifier: diameter (screen px), magnification
@@ -704,15 +1114,27 @@ window.addEventListener("load", function() {{
   }};
   lkImg.src = "data:image/png;base64,{lookup}";
 
-  // copy a square of the photo (side s image px at sx, sy) to a square of side d at (dx, dy);
+  // model pixel (col, row) -> position on the photo as a fraction of its width and height
+  function frac(col, row) {{
+    const c = ((col - DX) % W + W) % W;
+    const r = Math.min(H - 1, Math.max(0, row - DY));
+    return [(c + 0.5) / W, (r + 0.5) / H];
+  }}
+  // cursor on the displayed photo -> model pixel
+  function modelPixel(fx, fy) {{
+    const c = Math.min(W - 1, Math.floor(fx * W)), r = Math.min(H - 1, Math.floor(fy * H));
+    return [((c + DX) % W + W) % W, Math.min(H - 1, Math.max(0, r + DY))];
+  }}
+
+  // copy a square of the photo (side s photo px at sx, sy) to a square of side d at (dx, dy);
   // wraps around the 360° seam in x, clips at the top and bottom
   function blit(ctx, sx, sy, s, dx, dy, d) {{
     const k = d / s;
-    const y0 = Math.max(sy, 0), y1 = Math.min(sy + s, H);
+    const y0 = Math.max(sy, 0), y1 = Math.min(sy + s, PH);
     if (y1 <= y0) return;
-    const parts = sx < 0 ? [[sx, 0, sx + W], [0, sx + s, 0]]
-                : sx + s > W ? [[sx, W, sx], [W, sx + s, 0]]
-                : [[sx, sx + s, sx]];                 // [unwrapped start, end, image x of start]
+    const parts = sx < 0 ? [[sx, 0, sx + PW], [0, sx + s, 0]]
+                : sx + s > PW ? [[sx, PW, sx], [PW, sx + s, 0]]
+                : [[sx, sx + s, sx]];                 // [unwrapped start, end, photo x of start]
     for (const [ua, ub, ia] of parts) {{
       if (ub <= ua) continue;
       ctx.drawImage(img, ia, y0, ub - ua, y1 - y0,
@@ -727,7 +1149,8 @@ window.addEventListener("load", function() {{
     const ctx = cv.getContext("2d");
     ctx.scale(dpr, dpr);
     if (col < 0) return;
-    const x = (col + 0.5) * cw / W, y = (row + 0.5) * ch / H;
+    const [fx, fy] = frac(col, row);
+    const x = fx * cw, y = fy * ch;
 
     // magnifier: the photo around the pixel, enlarged, in a circle
     if (lens) {{
@@ -736,7 +1159,7 @@ window.addEventListener("load", function() {{
       ctx.beginPath(); ctx.arc(x, y, LENS / 2, 0, 2 * Math.PI); ctx.clip();
       ctx.fillStyle = "#222"; ctx.fillRect(x - LENS / 2, y - LENS / 2, LENS, LENS);
       ctx.imageSmoothingEnabled = false;
-      blit(ctx, col + 0.5 - s / 2, row + 0.5 - s / 2, s, x - LENS / 2, y - LENS / 2, LENS);
+      blit(ctx, fx * PW - s / 2, fy * PH - s / 2, s, x - LENS / 2, y - LENS / 2, LENS);
       ctx.restore();
       ctx.strokeStyle = "white"; ctx.lineWidth = 2; ctx.globalAlpha = 0.9;
       ctx.beginPath(); ctx.arc(x, y, LENS / 2, 0, 2 * Math.PI); ctx.stroke();
@@ -804,8 +1227,7 @@ window.addEventListener("load", function() {{
 
     img.addEventListener("mousemove", ev => {{
       if (!rx || !ry) return;
-      const col = Math.min(W - 1, Math.floor(ev.offsetX / img.clientWidth * W));
-      const row = Math.min(H - 1, Math.floor(ev.offsetY / img.clientHeight * H));
+      const [col, row] = modelPixel(ev.offsetX / img.clientWidth, ev.offsetY / img.clientHeight);
       draw(col, row, false);
       const i = (Math.min(RH - 1, Math.floor(row / STEP)) * RW + Math.min(RW - 1, Math.floor(col / STEP))) * 4;
       const vx = rx[i] * 65536 + rx[i + 1] * 256 + rx[i + 2];
