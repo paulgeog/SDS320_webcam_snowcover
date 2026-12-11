@@ -201,6 +201,7 @@ def save_scores(per_image, per_split, out_dir):
 
 # ---------------------------------------------------------------------------
 # Figures
+# created by Claude (Anthropic)
 # ---------------------------------------------------------------------------
 
 def plot_images(data_root, out_dir, splits, have_probs=False, uncertain_below=0.6, disagreement=False):
@@ -269,43 +270,3 @@ def plot_images(data_root, out_dir, splits, have_probs=False, uncertain_below=0.
             plt.tight_layout()
             fig.savefig(fig_dir / f"{split}_{img_path.stem}.png", dpi=150, bbox_inches="tight")
             plt.show()
-
-
-# ---------------------------------------------------------------------------
-# Optional: stricter snow threshold
-# ---------------------------------------------------------------------------
-
-def apply_snow_threshold(pred, prob, t):
-    """Snow pixels with a snow probability below t get the more likely of no snow / cloud-fog."""
-    out = pred.copy()
-    demote = (pred == SNOW) & (prob[SNOW] < t)
-    out[demote] = np.where(prob[3] > prob[1], 3, 1)[demote]
-    return out
-
-
-def pooled_scores(data_root, out_dir, split, t=None):
-    """Scores over all images of a split; t = snow threshold, None = normal prediction."""
-    data_root, out_dir = Path(data_root), Path(out_dir)
-    cm = np.zeros((NUM_CLASSES, NUM_CLASSES), dtype=np.int64)
-    for img_path in list_tifs(data_root / "geotiff" / split / "images"):
-        lab = read_band(data_root / "geotiff" / split / "labels" / img_path.name)
-        pred = read_band(out_dir / "predictions" / split / img_path.name)
-        if t is not None:
-            pred = apply_snow_threshold(pred, read_probs(out_dir / "probabilities" / split / img_path.name), t)
-        valid = lab != IGNORE_INDEX
-        cm += confusion(lab[valid], pred[valid])
-    iou, _ = scores(cm)
-    return {
-        "split": split,
-        "snow threshold": "argmax" if t is None else t,
-        "accuracy": np.trace(cm) / cm.sum(),
-        **{f"IoU {CLASS_NAMES[c]}": iou[c] for c in EVAL_CLASSES},
-        "snow share label": cm[SNOW].sum() / cm.sum(),
-        "snow share pred": cm[:, SNOW].sum() / cm.sum(),
-    }
-
-
-def snow_threshold_table(data_root, out_dir, splits, thresholds):
-    """One row per split and threshold, always including the normal prediction ('argmax')."""
-    return pd.DataFrame([pooled_scores(data_root, out_dir, s, t)
-                         for s in splits for t in [None, *thresholds]]).round(3)

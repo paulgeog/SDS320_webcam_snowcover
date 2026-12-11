@@ -1,3 +1,5 @@
+# file created by Claude (Anthropic)
+
 """
 label_log.py - save snow labels as versioned PNGs and log how each was made.
 

@@ -1,3 +1,5 @@
+# File made by Claude (Anthropic)
+
 """
 snow_map.py - snow cover map from a segmentation prediction and the camera's
 pixel -> surface map (see SURFACE.md / data/surface/<Station>/<cam>/).

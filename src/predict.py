@@ -1,7 +1,7 @@
 """
 predict.py - one webcam image -> class probabilities and the per-pixel layers of the snow map.
 
-Used by 4-3_image_to_map. Any image of a known station works:
+Used by 4-2_image_to_map. Any image of a known station works:
 - the usual 4260 x 800 images (7050-890711_20260225_1110UTC.jpg)
 - other sizes (e.g. the high-resolution Tschuggen-2026_1205_154000.jpg, 10896 x 2048), which are
   resized to 4260 x 800 and shifted by the alignment stored for that size, so they line up with
@@ -319,6 +319,7 @@ def snow_layers(probs, ignore):
 
 # ==========================================================================
 # Fused days (4-2_daily_fusion) and the map caption
+# created by Claude (Anthropic)
 # ==========================================================================
 def load_fused(name, run_dir):
     """A fused day from 4-2_daily_fusion, e.g. "7050-890711_20261205_fused", with the same per-pixel

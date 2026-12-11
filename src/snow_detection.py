@@ -1,3 +1,5 @@
+# file made by Claude (Anthropic)
+
 """
 snow_detection.py - algorithmic first-level snow masks for webcam images,
 re-implemented from PRACTISE.m (Haerer et al., V.2.1).

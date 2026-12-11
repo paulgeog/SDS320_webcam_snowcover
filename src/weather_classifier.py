@@ -1,3 +1,5 @@
+# file created by Claude (Anthropic)
+
 """Run the trained weather/daytime classifier (ResNet50, GeoAI TimmClassifier).
 
 Classes: clouds, fog, night, sunny.
