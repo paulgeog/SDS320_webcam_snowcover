@@ -4,57 +4,36 @@ channels:
   - nodefaults
 dependencies:
   - python=3.12
-  - pip
-  - nbstripout
-  
-  # Notebook environment
-  - jupyterlab
-  - notebook
-  - ipykernel
+  - pip=26.2
+  - nbstripout=0.9           # strips notebook outputs on commit (.gitattributes)
 
-  # Core Geospatial stack (Let Conda handle the C-dependencies)
-  - gdal
-  - proj
-  - pyproj
-  - rasterio
-  - rioxarray
-  - xarray
-  - geopandas
-  - shapely
-  - fiona
-  - pyogrio
+  # Notebook environment
+  - jupyterlab=4.6
+  - ipykernel=7.4
+
+  # Geospatial stack (conda handles the C dependencies; geoai needs geopandas and rioxarray too)
+  - gdal=3.13
+  - rasterio=1.5
+  - pyproj=3.8
+  - shapely=2.2
+  - geopandas=1.2
+  - rioxarray=0.23
+  - folium=0.20              # Leaflet map in src/snow_map.py
 
   # General scientific Python
-  - numpy
-  - pandas
-  - matplotlib-base
-  - scikit-learn
-  - scikit-image
-  - tqdm
-  - requests
-  - python-dotenv
+  - numpy=2.5
+  - pandas=2.2
+  - matplotlib-base=3.11
+  - pillow=13.0
+  - tqdm=4.70
+  - python-dotenv=1.2        # reads the data paths from .env (src/config.py)
 
-    # Label editing
-  - napari>=0.5
-  - pyside6
+  # Label editing
+  - napari=0.9
+  - pyside6=6.11
 
-  # Cloud/data access
-  - boto3
-  - s3fs
-  - awscli
-  - pystac-client
-  - planetary-computer
-
-
-  # Use Pip for the GeoAI and specific rendering tools
+  # Deep learning: geoai installs the rest it needs (torchgeo, timm, leafmap, scikit-learn, ...)
   - pip:
-    - geoai-py
-    - torch
-    - torchgeo
-    - torchvision
-    - lightning
-    - segment-geospatial
-    - folium
-    - leafmap
-    - localtileserver
-    - quackosm
+    - geoai-py==0.43.1
+    - torch==2.15.0
+    - lightning==2.6.6
