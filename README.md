@@ -127,3 +127,5 @@ Class values for training: 0 = ignore, 1 = no snow, 2 = snow, 3 = clouds/fog.
 ## 5. References
 - Härer, S., Bernhardt, M., & Schulz, K. (2016). PRACTISE – Photo Rectification And ClassificaTIon SoftwarE (V.2.1). *Geoscientific Model Development*, 9, 307–321.
 - Salvatori, R., Plini, P., Giusto, M., Valt, M., Salzano, R., Montagnoli, M., Cagnati, A., Crepaz, G., & Sigismondi, D. (2011). Snow cover monitoring with images from digital camera systems. *Italian Journal of Remote Sensing*, 43(2), 137–145.
+- Portenier, C., Hüsler, F., Härer, S., & Wunderle, S. (2020). Towards a webcam-based snow cover monitoring network: Methodology and evaluation. The Cryosphere, 14(4), 1409–1423. https://doi.org/10.5194/tc-14-1409-2020
+

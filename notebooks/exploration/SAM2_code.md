@@ -1,4 +1,6 @@
 # SAM2 code
+The code in this markdown was created by CLaude (Anthropic).  
+
 This markdown file contains the code of the file which created the snow mask in the SAM2 repository (https://github.com/facebookresearch/sam2.git).  
 The content of the block below must be copied into a new file in the SAM2 repository, the files like the snow-mask need to be uploaded into the data folder of that repository first. Possible relative paths need to be corrected:
 
