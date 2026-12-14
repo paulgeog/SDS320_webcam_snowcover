@@ -8,17 +8,17 @@ The geometry (which map cell is seen by which image pixel) depends only on the
 surface map and the settings, not on the image. It is computed once and cached;
 each image is then mapped with a single array lookup.
 
-    from src.snow_map import (load_surface, load_geometry, load_prediction,
-                              building_mask, map_image, write_tiles, building_tiles,
-                              interactive_map)
+    from src import snow_map as sm
 
-    surf = load_surface(SURFACE)
-    geom = load_geometry(surf, max_range=5000, min_grazing_deg=5,
-                         buildings=building_mask(IMG))              # cached
-    pred = load_prediction(IMG, DATASET, RUN_NAME)
-    mapped = map_image(geom, pred)                 # grid at the tile zoom + 10 m counts
-    write_tiles(mapped["grid"], geom, out_dir / "tiles_classes", layer="classes")
-    building_tiles(geom)                           # fixed buildings layer, once per geometry
+    surf = sm.load_surface(SURFACE)
+    geom = sm.load_geometry(surf, max_range=5000, min_grazing_deg=5,
+                            buildings=sm.building_mask(station=STATION))     # cached
+    build_dir = sm.building_tiles(geom)                    # fixed buildings layer, once per geometry
+    grid = sm.map_layer(geom, classes)                     # classes on the tile grid
+    sm.write_tiles(grid, geom, OUT / "tiles_classes", layer="classes")
+    sm.not_observed_tiles(grid, geom, OUT / "tiles_not_observed")
+    fmap = sm.interactive_map(geom, grid, IMG, photo, tile_dirs, surf)
+    sm.save_geotiff(OUT / "classes_1m.tif", sm.lv95_raster(geom, classes), geom)
 
 Class values on the map: 0 not observed, 1 no snow, 2 snow, 3 cloud/fog.
 Continuous layers (snow probability, uncertainty; see src/predict.py) are mapped the same way:
@@ -43,7 +43,7 @@ Geometry, in short
   their own they form the map-space buildings mask (build_merc_cell, build_lv95_cell).
 - Two lookups are stored as sparse (cell, pixel) pairs: one on the Web Mercator pixel
   grid of the highest tile zoom (aligned to the XYZ tiles, so no reprojection per image),
-  one on an LV95 grid of res_fine metres (GeoTIFF export, 10 m aggregation).
+  one on an LV95 grid of res_fine metres (GeoTIFF export, area numbers).
 """
 import base64
 import hashlib
@@ -60,7 +60,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-from .config import TRAIN_DIR, STATIONS, FILENAME_RE
+from .config import STATIONS, FILENAME_RE
 
 ORIG_WIDTH = 4260                       # panorama width without wrap padding
 CLASS_NAMES = {0: "not observed", 1: "no snow", 2: "snow", 3: "cloud/fog", 4: "building"}
@@ -72,7 +72,7 @@ _R = 6378137.0
 _ORIGIN = np.pi * _R                    # 20037508.34 m: x of the left / y of the top tile edge
 _TILE = 256
 
-GEOMETRY_VERSION = 3                    # bump when the geometry code changes -> new cache
+GEOMETRY_VERSION = 4                    # bump when the geometry code changes -> new cache
 
 
 # ==========================================================================
@@ -88,31 +88,6 @@ def load_surface(surface_path):
     surf["path"] = surface_path
     surf["cam_e"], surf["cam_n"] = meta["pose"]["cam_e"], meta["pose"]["cam_n"]
     return surf
-
-
-def load_prediction(img_name, dataset, run_name):
-    """Class map (0 ignore, 1 no snow, 2 snow, 3 cloud/fog) of img_name from a training run.
-
-    Looks in TRAIN_DIR/<dataset>/models/<run>/predictions/{val,test,single}/<stem>.tif.
-    Warns if the image was used to train the dataset."""
-    import rasterio
-
-    run_dir = TRAIN_DIR / dataset / "models" / run_name
-    if not run_dir.is_dir():
-        raise FileNotFoundError(f"{run_dir} not found")
-    stem = Path(img_name).stem
-    hits = sorted((run_dir / "predictions").rglob(f"{stem}.tif"))
-    if not hits:
-        raise FileNotFoundError(
-            f"No prediction of {run_name} for {img_name}. "
-            "Run predict_single_image (or 3-4a_testing for val/test images) first.")
-    with rasterio.open(hits[0]) as src:
-        pred = src.read(1)[:, :ORIG_WIDTH]          # remove the wrap padding
-    print(f"loaded predictions/{hits[0].parent.name}/{hits[0].name}")
-    if any((TRAIN_DIR / dataset / "geotiff" / "train").rglob(f"{stem}*")):
-        warnings.warn(f"{img_name} was used for training {dataset}. "
-                      "This map shows training data, not an independent result.")
-    return pred
 
 
 def building_mask(img_name=None, shape=(800, ORIG_WIDTH), station=None):
@@ -204,7 +179,7 @@ def _cache_name(surf, settings):
 
 
 def load_geometry(surf, max_range=5000, min_grazing_deg=5, burn_max_footprint=300,
-                  res_fine=1, res_coarse=10, tile_zoom=(13, 17), lookup_zoom=15,
+                  res_fine=1, tile_zoom=(13, 17), lookup_zoom=15,
                   buildings=None, cache_dir=None, rebuild=False):
     """Geometry lookups for this surface map and settings, from the cache or built (once).
 
@@ -213,8 +188,6 @@ def load_geometry(surf, max_range=5000, min_grazing_deg=5, burn_max_footprint=30
       merc_shape, merc_tx0, merc_ty0, merc_res, merc_x0, merc_y0
       lv95_cell, lv95_pix   sparse lookup on the LV95 grid at res_fine
       lv95_shape, lv95_e0, lv95_n1, res_fine
-      agg_cell, agg_pix, agg_w   (coarse cell, pixel, number of fine cells) for res_coarse
-      agg_shape, res_coarse
       panel_png             PNG bytes of the map -> pixel lookup at lookup_zoom (webcam panel)
     buildings: permanent buildings mask (H, W bool) or None; building pixels get footprints
     from building neighbours only and are burned on top (see module docstring), and
@@ -223,11 +196,9 @@ def load_geometry(surf, max_range=5000, min_grazing_deg=5, burn_max_footprint=30
     Pixel indices are row * width + col."""
     settings = dict(max_range=float(max_range), min_grazing_deg=float(min_grazing_deg),
                     burn_max_footprint=float(burn_max_footprint), res_fine=float(res_fine),
-                    res_coarse=float(res_coarse), tile_zmax=int(tile_zoom[1]), lookup_zoom=int(lookup_zoom),
+                    tile_zmax=int(tile_zoom[1]), lookup_zoom=int(lookup_zoom),
                     buildings=None if buildings is None else
                     hashlib.sha1(np.packbits(np.asarray(buildings, bool)).tobytes()).hexdigest()[:10])
-    if res_coarse % res_fine:
-        raise ValueError("res_coarse must be a multiple of res_fine")
     cache_dir = Path(cache_dir) if cache_dir else surf["path"].parent / "cache"
     cache_dir.mkdir(parents=True, exist_ok=True)
     name = _cache_name(surf, settings)
@@ -239,7 +210,6 @@ def load_geometry(surf, max_range=5000, min_grazing_deg=5, burn_max_footprint=30
         geom = {k: (v.item() if v.ndim == 0 else v) for k, v in geom.items()}
         geom["merc_shape"] = tuple(int(s) for s in geom["merc_shape"])
         geom["lv95_shape"] = tuple(int(s) for s in geom["lv95_shape"])
-        geom["agg_shape"] = tuple(int(s) for s in geom["agg_shape"])
         geom["img_shape"] = tuple(int(s) for s in geom["img_shape"])
         geom["panel_png"] = png.read_bytes()
         geom["settings"] = settings
@@ -255,7 +225,7 @@ def load_geometry(surf, max_range=5000, min_grazing_deg=5, burn_max_footprint=30
         shutil.rmtree(d, ignore_errors=True)
     png.write_bytes(geom["panel_png"])
     (cache_dir / f"{name}.json").write_text(json.dumps(settings, indent=2))
-    for k in ("merc_shape", "lv95_shape", "agg_shape", "img_shape"):
+    for k in ("merc_shape", "lv95_shape", "img_shape"):
         geom[k] = tuple(int(v) for v in geom[k])
     geom["settings"] = settings
     geom["cache_stem"] = cache_dir / name
@@ -275,7 +245,7 @@ def _building_corners(surf, building_px):
 
 
 def _build_geometry(surf, max_range, min_grazing_deg, burn_max_footprint,
-                    res_fine, res_coarse, tile_zmax, lookup_zoom, buildings=None, building_px=None):
+                    res_fine, tile_zmax, lookup_zoom, buildings=None, building_px=None):
     from pyproj import Transformer
     from rasterio.transform import from_origin
 
@@ -317,29 +287,19 @@ def _build_geometry(surf, max_range, min_grazing_deg, burn_max_footprint,
     def all_rings(X_list, Y_list):
         return np.concatenate([_rings(X, Y, r, c) for X, Y, (_, _, r, c) in zip(X_list, Y_list, parts)])
 
-    # ---- LV95 grid at res_fine, aligned to res_coarse
+    # ---- LV95 grid at res_fine, aligned to multiples of res_fine
     rings = all_rings([p[0] for p in parts], [p[1] for p in parts])
     e_min, e_max = np.nanmin(rings[..., 0]), np.nanmax(rings[..., 0])
     n_min, n_max = np.nanmin(rings[..., 1]), np.nanmax(rings[..., 1])
-    e0 = np.floor(e_min / res_coarse) * res_coarse
-    n1 = np.ceil(n_max / res_coarse) * res_coarse
-    ncol_c = int(np.ceil((e_max - e0) / res_coarse))
-    nrow_c = int(np.ceil((n1 - n_min) / res_coarse))
-    f = int(round(res_coarse / res_fine))
-    lv_shape = (nrow_c * f, ncol_c * f)
+    e0 = np.floor(e_min / res_fine) * res_fine
+    n1 = np.ceil(n_max / res_fine) * res_fine
+    lv_shape = (int(np.ceil((n1 - n_min) / res_fine)), int(np.ceil((e_max - e0) / res_fine)))
     print(f"  LV95 grid {lv_shape[0]} × {lv_shape[1]} at {res_fine:g} m")
     lv_cell, lv_val = _burn(rings, pix + 1, from_origin(e0, n1, res_fine, res_fine), lv_shape)
     lv_pix = lv_val - 1
     b_lv = _burn(rings[len(rings) - n_build:], np.ones(n_build, np.uint32),
                  from_origin(e0, n1, res_fine, res_fine), lv_shape)[0] if n_build else np.zeros(0, np.uint32)
     del rings, lv_val
-
-    # coarse aggregation: (coarse cell, pixel) -> number of fine cells
-    r_f, c_f = np.divmod(lv_cell.astype(np.int64), lv_shape[1])
-    agg_key = ((r_f // f) * ncol_c + c_f // f) * (H * W) + lv_pix
-    keys, counts = np.unique(agg_key, return_counts=True)
-    agg_cell, agg_pix = np.divmod(keys, H * W)
-    del r_f, c_f, agg_key, keys
 
     # ---- Web Mercator grid at the highest tile zoom
     zmax = tile_zmax
@@ -381,8 +341,6 @@ def _build_geometry(surf, max_range, min_grazing_deg, burn_max_footprint,
         tile_zmax=zmax, lookup_zoom=lookup_zoom,
         lv95_cell=lv_cell, lv95_pix=lv_pix.astype(np.uint32), lv95_shape=np.array(lv_shape),
         lv95_e0=e0, lv95_n1=n1, res_fine=res_fine,
-        agg_cell=agg_cell.astype(np.uint32), agg_pix=agg_pix.astype(np.uint32),
-        agg_w=counts.astype(np.uint32), agg_shape=np.array((nrow_c, ncol_c)), res_coarse=res_coarse,
         img_shape=np.array((H, W)), cam_e=surf["cam_e"], cam_n=surf["cam_n"],
         jump_ratio=fc["jump_ratio"], n_footprints=len(rows),
         build_merc_cell=b_m, build_lv95_cell=b_lv,
@@ -393,30 +351,9 @@ def _build_geometry(surf, max_range, min_grazing_deg, burn_max_footprint,
 # ==========================================================================
 # Per image
 # ==========================================================================
-def map_image(geom, cls):
-    """Map one image's classes (H, W uint8) with the cached geometry.
-
-    Returns dict:
-      grid      uint8 class raster on the Web Mercator grid (tiles)
-      counts    (5, rows, cols) area in fine cells per class on the coarse LV95 grid
-      snow_frac snow / (snow + no snow) per coarse cell, NaN where no ground was seen"""
-    flat = cls.ravel()
-    grid = np.zeros(geom["merc_shape"], np.uint8)
-    grid.ravel()[geom["merc_cell"]] = flat[geom["merc_pix"]]
-
-    n_coarse = int(np.prod(geom["agg_shape"]))
-    c_agg = flat[geom["agg_pix"]]
-    counts = np.stack([np.bincount(geom["agg_cell"], weights=geom["agg_w"] * (c_agg == k), minlength=n_coarse)
-                       for k in range(5)]).reshape(5, *geom["agg_shape"])
-    seen = counts[1] + counts[2]
-    with np.errstate(invalid="ignore", divide="ignore"):
-        snow_frac = np.where(seen > 0, counts[2] / seen, np.nan)
-    return {"grid": grid, "counts": counts, "snow_frac": snow_frac}
-
-
 def map_layer(geom, values):
-    """Any per-pixel uint8 layer (H, W) on the Web Mercator grid of the tiles (0 where not seen),
-    e.g. encode_unit(snow probability)."""
+    """A per-pixel uint8 layer (H, W) on the Web Mercator grid of the tiles, 0 where no pixel sees
+    the cell: the classes, or e.g. encode_unit(snow probability)."""
     grid = np.zeros(geom["merc_shape"], np.uint8)
     grid.ravel()[geom["merc_cell"]] = values.ravel()[geom["merc_pix"]]
     return grid
@@ -673,46 +610,11 @@ def _merc_to_latlon(x, y):
     return np.degrees(2 * np.arctan(np.exp(y / _R)) - np.pi / 2), np.degrees(x / _R)
 
 
-def not_observed_overlay(grid, geom, path, step=4):
-    """Grey 'not observed' layer as one paletted PNG on the Web Mercator grid (every step-th pixel).
-    Returns the path and its folium bounds."""
-    g = grid[step // 2::step, step // 2::step] == 0
-    im = Image.fromarray(g.astype(np.uint8))
-    im.putpalette([0, 0, 0, *NOT_OBSERVED_COLOUR] + [0] * (254 * 3))
-    im.save(path, format="PNG", transparency=bytes([0, 255]))
-    return str(path), _merc_bounds(geom, grid.shape)
-
-
 def _merc_bounds(geom, shape):
     x0, y0, res = geom["merc_x0"], geom["merc_y0"], geom["merc_res"]
     south, west = _merc_to_latlon(x0, y0 - shape[0] * res)
     north, east = _merc_to_latlon(x0 + shape[1] * res, y0)
     return [[float(south), float(west)], [float(north), float(east)]]
-
-
-def coarse_overlay(arr, geom, cmap, vmin, vmax, path):
-    """An LV95 coarse-grid array (e.g. snow_frac) reprojected to Web Mercator, saved as PNG.
-    NaN is transparent. Returns the path and its folium bounds."""
-    from rasterio.transform import from_origin
-    from rasterio.warp import calculate_default_transform, reproject, Resampling
-
-    rc = geom["res_coarse"]
-    nrow, ncol = arr.shape
-    e0, n1 = geom["lv95_e0"], geom["lv95_n1"]
-    t, w, h = calculate_default_transform("EPSG:2056", "EPSG:3857", ncol, nrow,
-                                          e0, n1 - nrow * rc, e0 + ncol * rc, n1)
-    out = np.full((h, w), np.nan, np.float32)
-    reproject(arr.astype(np.float32), out, src_transform=from_origin(e0, n1, rc, rc), src_crs="EPSG:2056",
-              dst_transform=t, dst_crs="EPSG:3857", resampling=Resampling.nearest,
-              src_nodata=np.nan, dst_nodata=np.nan)
-    rgba = cmap(np.clip((out - vmin) / (vmax - vmin), 0, 1))
-    rgba[..., 3] = np.isfinite(out)
-    x0, y0 = t * (0, 0)
-    x1, y1 = t * (w, h)
-    south, west = _merc_to_latlon(x0, y1)
-    north, east = _merc_to_latlon(x1, y0)
-    Image.fromarray((rgba * 255).astype(np.uint8)).save(path, format="PNG")
-    return str(path), [[float(south), float(west)], [float(north), float(east)]]
 
 
 # swisstopo WMTS layers (EPSG:3857): (layer id, name, format, highest native zoom)
@@ -748,43 +650,37 @@ def _swisstopo(layer, name, zmin, show=False, fmt="jpeg", max_native=18, overlay
         show=show, overlay=overlay, opacity=opacity, **({"pane": pane} if pane else {}))
 
 
-def interactive_map(geom, grid, img_name, photo_path, out_dir, snow_frac=None, tile_dirs=None,
-                    lens_px=180, lens_zoom=2, surf=None, reverse_step=2,
-                    photo_shift=(0, 0), show=None, opacity=None, layer_names=None,
-                    swisstopo_overlays=True, controls=True, info=None, class_labels=None):
-    """Folium map: swisstopo base maps, 1 m layers from tiles (relative folders next to the HTML),
-    grey 'not observed', optional coarse snow fraction, webcam marker, and the webcam image below
-    the map with the cursor position marked in it.
+def interactive_map(geom, grid, img_name, photo_path, tile_dirs, surf, lens_px=180, lens_zoom=2,
+                    reverse_step=2, photo_shift=(0, 0), info=None, class_labels=None):
+    """Folium map: swisstopo base maps and overlays, the 1 m layers from tiles (relative folders
+    next to the HTML), webcam marker, one control panel (base map, and visibility, opacity and
+    legend per layer), and the webcam image below the map with the cursor position marked in it.
 
-    out_dir: folder of the HTML; the overlay PNGs are written there and embedded.
-    tile_dirs: {layer: folder}, paths relative to the HTML. Layers: "classes", "snow_prob",
-      "uncertainty", "buildings" (drawn in this order, buildings on top), and "not_observed"
-      (from not_observed_tiles; without it, the grey layer is one coarser image as before).
+    grid: the classes on the Web Mercator grid (map_layer); only its extent is used.
+    tile_dirs: {layer: folder}, paths relative to the HTML. Required: "not_observed"
+      (not_observed_tiles). Others: "classes", "snow_prob", "uncertainty", "buildings"
+      (drawn in this order, buildings on top).
+    surf: the surface map; the cursor on the webcam image is also marked on the map (cross and
+      circle), from a pixel -> map lookup sampled every reverse_step pixels.
     lens_px, lens_zoom: diameter (screen pixels) and magnification (relative to the full-resolution
       photo) of the magnifier at the marked position in the webcam image.
-    surf: the surface map; if given, the cursor on the webcam image is also marked on the map
-      (cross and circle), from a pixel -> map lookup sampled every reverse_step pixels.
     photo_path, photo_shift: the photo shown below the map, at any size, and the (dx, dy) shift that
       was applied to it (resized to 4260 x 800) to line it up with the surface map. The original
       high-resolution photo gives a sharper magnifier.
-    show, opacity, layer_names: per layer, override DEFAULT_SHOW, DEFAULT_OPACITY, LAYER_NAMES.
-    controls: one panel with the base maps, and visibility, opacity and legend per layer.
     info: {"title": ..., "lines": [...]} shown in a box at the top left and as the page title
       (what the map shows: single image or fusion, date and time; see predict.caption).
-    class_labels: legend names of the classes, overriding CLASS_NAMES (e.g. for a fused day)."""
+    class_labels: legend names of the classes, overriding CLASS_NAMES (e.g. for a fused day).
+    Layer names, visibility at start, opacity and drawing order: LAYER_NAMES, DEFAULT_SHOW,
+    DEFAULT_OPACITY, LAYER_Z."""
     import folium
-    from matplotlib.colors import LinearSegmentedColormap
     from pyproj import Transformer
 
-    show = {**DEFAULT_SHOW, **(show or {})}
-    opacity = {**DEFAULT_OPACITY, **(opacity or {})}
-    names = {**LAYER_NAMES, **(layer_names or {})}
+    show, opacity, names = DEFAULT_SHOW, DEFAULT_OPACITY, LAYER_NAMES
     zmin, zmax = geom["tile_zmin"], geom["tile_zmax"]
     cam_lon, cam_lat = Transformer.from_crs("EPSG:2056", "EPSG:4326", always_xy=True) \
         .transform(geom["cam_e"], geom["cam_n"])
-    out_dir = Path(out_dir)
-    tile_dirs = dict(tile_dirs or {})
-    grey_dir = tile_dirs.pop("not_observed", None)
+    tile_dirs = dict(tile_dirs)
+    grey_dir = tile_dirs.pop("not_observed")
     bounds = _merc_bounds(geom, grid.shape)
     (s, w), (n, e) = bounds
     m_lat, m_lon = 0.2 * (n - s), 0.2 * (e - w)          # room to pan past the edges of the grid
@@ -799,50 +695,23 @@ def interactive_map(geom, grid, img_name, photo_path, out_dir, snow_frac=None, t
     for b in base:
         b.add_to(fmap)
     base_rows = [(name, b.get_name()) for (_, name, _, _), b in zip(BASE_MAPS, base)]
-    if swisstopo_overlays:
-        for i, (lid, name, fmt, mz, z) in enumerate(SWISSTOPO_OVERLAYS):
-            folium.map.CustomPane(f"swisstopo_overlay_{i}", z_index=z).add_to(fmap)
-            t = _swisstopo(lid, name, zmin, fmt=fmt, max_native=mz, overlay=True,
-                           opacity=opacity["swisstopo overlay"], pane=f"swisstopo_overlay_{i}")
-            t.add_to(fmap)
-            sliders.append((name, [t.get_name()], "", opacity["swisstopo overlay"], False))
+    for i, (lid, name, fmt, mz, z) in enumerate(SWISSTOPO_OVERLAYS):
+        folium.map.CustomPane(f"swisstopo_overlay_{i}", z_index=z).add_to(fmap)
+        t = _swisstopo(lid, name, zmin, fmt=fmt, max_native=mz, overlay=True,
+                       opacity=opacity["swisstopo overlay"], pane=f"swisstopo_overlay_{i}")
+        t.add_to(fmap)
+        sliders.append((name, [t.get_name()], "", opacity["swisstopo overlay"], False))
 
-    if grey_dir is not None:
-        # not observed as tiles (not_observed_tiles): same grid and sampling as the other layers;
-        # tiles without a file (fully grey, and everything outside the grid) show grey.png
-        folium.map.CustomPane("not_observed", z_index=400).add_to(fmap)
-        grey_t = folium.TileLayer(tiles=f"{grey_dir}/{{z}}/{{x}}/{{y}}.png", attr="webcam snow map",
-                                  name="not observed", overlay=True, opacity=opacity["not observed"],
-                                  min_zoom=zmin, max_zoom=20, max_native_zoom=zmax, pane="not_observed",
-                                  error_tile_url=f"{grey_dir}/{NOT_OBSERVED_TILE}")
-        grey_t.add_to(fmap)
-        grey_vars = [grey_t.get_name()]
-    else:
-        # older version: the grid as one image (every 4th cell), plus grey far beyond it
-        uri, _ = not_observed_overlay(grid, geom, out_dir / "not_observed.png")
-        pad = 5                                                          # degrees
-        grey = folium.FeatureGroup(name="not observed").add_to(fmap)
-        grey_img = folium.raster_layers.ImageOverlay(uri, bounds=bounds, opacity=opacity["not observed"],
-                                                     pixelated=True)
-        grey_img.add_to(grey)
-        grey_frame = folium.Polygon(
-            locations=[[[s - pad, w - pad], [s - pad, e + pad], [n + pad, e + pad], [n + pad, w - pad]],
-                       [[s, w], [n, w], [n, e], [s, e]]],               # outer ring, grid as a hole
-            stroke=False, fill=True, fill_color="#808080", fill_opacity=opacity["not observed"],
-            interactive=False,
-        )
-        grey_frame.add_to(grey)
-        grey_vars = [grey_img.get_name(), grey_frame.get_name()]
-    sliders.append(("not observed", grey_vars,
+    # not observed as tiles (not_observed_tiles): same grid and sampling as the other layers;
+    # tiles without a file (fully grey, and everything outside the grid) show grey.png
+    folium.map.CustomPane("not_observed", z_index=400).add_to(fmap)
+    grey_t = folium.TileLayer(tiles=f"{grey_dir}/{{z}}/{{x}}/{{y}}.png", attr="webcam snow map",
+                              name="not observed", overlay=True, opacity=opacity["not observed"],
+                              min_zoom=zmin, max_zoom=20, max_native_zoom=zmax, pane="not_observed",
+                              error_tile_url=f"{grey_dir}/{NOT_OBSERVED_TILE}")
+    grey_t.add_to(fmap)
+    sliders.append(("not observed", [grey_t.get_name()],
                     _swatch(NOT_OBSERVED_COLOUR, "sky, hidden, out of range"), opacity["not observed"], True))
-    if snow_frac is not None:
-        cmap = LinearSegmentedColormap.from_list("snow", ["saddlebrown", "cyan"])
-        uri, bounds = coarse_overlay(snow_frac, geom, cmap, 0, 1, out_dir / "snow_fraction.png")
-        sf = folium.raster_layers.ImageOverlay(uri, bounds=bounds, name=f"snow fraction ({geom['res_coarse']:g} m)",
-                                               opacity=0.8, pixelated=True, show=False)
-        sf.add_to(fmap)
-        sliders.append((f"snow fraction ({geom['res_coarse']:g} m)", [sf.get_name()], "", 0.8, False))
-
     legends = {
         "classes": "".join(_swatch(CLASS_COLOURS[k], {**CLASS_NAMES, **(class_labels or {})}[k]) for k in (1, 2, 3)),
         "buildings": _swatch(CLASS_COLOURS[4], "permanent buildings"),
@@ -864,11 +733,8 @@ def interactive_map(geom, grid, img_name, photo_path, out_dir, snow_frac=None, t
                   icon=folium.Icon(color="red", icon="camera")).add_to(fmap)
     if info:
         _add_info_box(fmap, info)
-    if controls:
-        _add_layer_panel(fmap, base_rows, opacity["base"], sliders)
-    else:
-        folium.LayerControl(collapsed=False).add_to(fmap)
-    reverse = _reverse_lookup(surf, geom, reverse_step) if surf is not None else None
+    _add_layer_panel(fmap, base_rows, opacity["base"], sliders)
+    reverse = _reverse_lookup(surf, geom, reverse_step)
     _add_webcam_panel(fmap, geom, img_name, photo_path, lens_px, lens_zoom, reverse, photo_shift)
     return fmap
 
